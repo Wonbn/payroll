@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://api.github.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src https://cdn.jsdelivr.net; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'"/>
+<meta name="robots" content="noindex"/><meta name="referrer" content="no-referrer"/>
+<title>FEM LAB PAYROLL</title><link rel="icon" href="app/static/fem-logo-white.png"/>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/variable/pretendardvariable.css"/><link rel="stylesheet" href="app/static/style.css"/></head>
+<body>
+<div id="gate" class="login-shell"><div class="login-card">
+ <div class="brand-mark">연구실 · PAYROLL</div><h1>인건비 관리 시스템</h1><p id="gate-text">교수님의 접속 열쇠를 입력해 주세요.</p>
+ <form id="gate-form" class="stack"><label>접속 열쇠 (GitHub 토큰)<input id="gate-key" type="password" autocomplete="off" required/></label>
+ <label style="flex-direction:row;align-items:center"><input id="gate-remember" type="checkbox" style="width:auto;min-height:0"/>이 PC에서 기억하기 (공용 PC에서는 사용하지 마세요)</label>
+ <button type="submit" class="primary wide">들어가기</button></form>
+ <div id="gate-error" class="login-error hidden" role="alert"></div></div></div>
+<script type="module" src="web.js"></script>
+</body></html>

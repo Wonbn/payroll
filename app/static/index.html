@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>FEM LAB PAYROLL</title><link rel="icon" href="/static/fem-logo-white.png"/><link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin/><link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/variable/pretendardvariable.css"/><link rel="stylesheet" href="/static/style.css?v=430"/></head>
+<body>
+<div id="lock" class="login-shell hidden"><div class="login-card">
+ <div class="brand-mark">연구실 · PAYROLL</div>
+ <h1>인건비 관리 시스템</h1><p id="lock-subtitle">인증번호를 입력하면 바로 시작합니다.</p>
+ <form id="pin-unlock-form" class="stack hidden" autocomplete="off"><label id="login-user-wrap" class="hidden">사용자<select name="user_id" id="login-user"></select></label><label>인증번호<input name="pin" required type="password" inputmode="numeric" pattern="[0-9]*" maxlength="12" autocomplete="off" placeholder="숫자 인증번호"/></label>
+ <button type="submit" class="primary wide">들어가기</button></form>
+ <form id="pin-setup-form" class="stack hidden" autocomplete="off"><label>사용할 인증번호 (숫자 4~12자리)<input name="pin" required type="password" inputmode="numeric" pattern="[0-9]*" minlength="4" maxlength="12" autocomplete="new-password" placeholder="예: 6자리 숫자"/></label>
+ <label>인증번호 다시 입력<input name="pin_confirm" required type="password" inputmode="numeric" pattern="[0-9]*" minlength="4" maxlength="12" autocomplete="new-password"/></label>
+ <button type="submit" class="primary wide">인증번호 설정하고 시작</button></form>
+ <div id="lock-error" class="login-error hidden" role="alert" aria-live="assertive"></div>
+ <p class="muted small">등록된 사용자만 접속할 수 있습니다.</p>
+ </div></div>
+<div id="shell" class="shell hidden">
+ <aside class="sidebar">
+ <div class="brand"><div class="brand-logo"><img src="/static/fem-logo-white.png?v=053" alt="FEM LAB 로고"/></div><div class="brand-copy"><b>FEM LAB PAYROLL</b><span>인건비 관리</span></div></div>
+ <nav id="nav"></nav>
+ <div class="side-footer"><div id="account"></div><button class="ghost" id="about-app">프로그램 정보 · 제작자</button><button class="ghost" id="change-pin">인증번호 변경</button><button class="ghost" id="lock-now">화면 잠금</button></div>
+ </aside>
+ <div class="workspace"><header class="topbar"><div class="topbar-left"><h2 id="page-title">대시보드</h2></div>
+ <div class="topbar-right"><span class="status-pill"><span class="status-dot"></span><span id="access-pill"></span></span><span id="now" class="date-label"></span></div></header>
+ <main id="main" class="main"></main>
+ <footer class="footer">© 2026 서원빈 · FEM LAB PAYROLL · 제작자 표시 및 권리 고지</footer></div>
+</div>
+<div id="sync-banner" class="sync-banner hidden" role="status"><span id="sync-text"></span><button type="button" id="sync-refresh">새로고침</button></div>
+<div id="toast" class="toast hidden"></div>
+<dialog id="about-dialog" class="about-dialog"><div class="drawer-heading"><h3>프로그램 정보</h3><button type="button" id="about-close">닫기 ✕</button></div>
+<p><b>FEM LAB PAYROLL</b> · v0.4.0 (동시 접속 버전)</p><p>기획·요구사항 정리 및 제작: <strong>서원빈</strong></p>
+<p>© 2026 서원빈. All rights reserved. (프로젝트 표시)</p>
+<p class="muted small">이 표기는 개발 프로젝트의 제작자 표시이며 법적 창작·권리 귀속을 단독으로 증명하지 않습니다. 자세한 안내는 배포물의 NOTICE_OWNERSHIP.md를 확인하세요.</p></dialog>
+<dialog id="pin-dialog" class="about-dialog"><div class="drawer-heading"><h3>인증번호 변경</h3><button type="button" id="pin-close">닫기 ✕</button></div>
+<form id="change-pin-form" class="stack" autocomplete="off"><label>현재 인증번호<input type="password" name="current_pin" inputmode="numeric" maxlength="12" required/></label>
+<label>새 인증번호 (숫자 4~12자리)<input type="password" name="new_pin" inputmode="numeric" pattern="[0-9]*" minlength="4" maxlength="12" required/></label>
+<label>새 인증번호 확인<input type="password" name="new_pin_confirm" inputmode="numeric" pattern="[0-9]*" minlength="4" maxlength="12" required/></label>
+<button type="submit" class="primary">인증번호 변경</button></form>
+</dialog><script src="/static/app.js?v=430" defer></script>
+</body></html>
