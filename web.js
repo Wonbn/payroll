@@ -1,5 +1,5 @@
-// Runs the payroll program in this browser and keeps its data in the signed-in professor's Google Drive.
-import {CLIENT_ID,ALLOWED_EMAIL_SHA256} from './config.js?v=2';
+// Runs the payroll program in this browser and keeps its data in the signed-in user's own Google Drive.
+import {CLIENT_ID,ALLOWED_EMAILS_SHA256} from './config.js?v=3';
 const API='https://www.googleapis.com';
 const SCOPE='https://www.googleapis.com/auth/drive.file';   // only files this program created
 const FILE='payroll_data.zip',FOLDER='FEM LAB PAYROLL';
@@ -31,7 +31,7 @@ function signIn(){
           if(!google.accounts.oauth2.hasGrantedAllScopes(r,SCOPE))throw new Error('구글 드라이브 권한을 허용해야 사용할 수 있습니다.');
           token={value:r.access_token,expires:Date.now()+Number(r.expires_in)*1000};
           const {user}=await (await drive('/drive/v3/about?fields=user(emailAddress)')).json();
-          if(await sha256(user.emailAddress.toLowerCase())!==ALLOWED_EMAIL_SHA256)throw new Error('접속이 허용되지 않은 구글 계정입니다. 교수님 계정으로 로그인해 주세요.');
+          if(!ALLOWED_EMAILS_SHA256.includes(await sha256(user.emailAddress.toLowerCase())))throw new Error('접속이 허용되지 않은 구글 계정입니다. 등록된 계정으로 로그인해 주세요.');
           sessionStorage.setItem('payroll_token',JSON.stringify(token));ok();
         }catch(err){forget();no(err);}
       },
