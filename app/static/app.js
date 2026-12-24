@@ -2123,7 +2123,7 @@
     return {columns,rows};
   }
   function accessHTML(a){
-    if(window.payrollWeb)return `<section class="panel"><h3>접속 · 백업</h3><p class="explain">데이터는 비공개 저장소 ${esc(window.payrollWeb.repo)}에 저장됩니다. 저장할 때마다 이전 상태가 GitHub 기록에 남습니다.</p></section>`;
+    if(window.payrollWeb)return `<section class="panel"><h3>접속 · 백업</h3><p class="explain">데이터는 로그인한 구글 드라이브의 [FEM LAB PAYROLL] 폴더에 저장됩니다. 그날 처음 저장하기 전에 payroll_backup_날짜.zip으로 백업합니다.</p></section>`;
     const editable=a.can_manage&&a.is_server_pc;
     return `<section class="panel"><h3>사용자 · 접속</h3>
       <div class="callout">각자 자기 이름과 인증번호로 들어오고, 변경 로그에도 그 이름이 남습니다. 등록한 사용자는 모든 인건비를 보고 수정할 수 있습니다.</div>
