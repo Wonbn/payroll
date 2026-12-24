@@ -1,5 +1,5 @@
 // Runs the payroll program in this browser and keeps its data in the signed-in user's own Google Drive.
-import {CLIENT_ID,ALLOWED_EMAILS_SHA256} from './config.js?v=3';
+import {CLIENT_ID,ALLOWED_EMAILS_SHA256} from './config.js?v=4';
 const API='https://www.googleapis.com';
 const SCOPE='https://www.googleapis.com/auth/drive.file';   // only files this program created
 const FILE='payroll_data.zip',FOLDER='FEM LAB PAYROLL';
