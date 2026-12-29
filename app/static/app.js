@@ -1599,9 +1599,12 @@
     ${refundEntriesTable(entries,true)}`;
   }
 
-  async function refundAllocationPage(){
+  async function refundAllocationPage(visible){
     S.refundYear??=S.allocationYear;
     const data=await api(`/api/payroll-refunds?year=${S.refundYear}`);
+    data.researchers=data.researchers.filter(visible);
+    data.people=data.people.filter(visible);
+    data.entries=data.entries.filter(visible);
     const manage=S.refundView==='manage';
     const overview=manage?null:refundOverview(data);
     $('main').innerHTML=allocationModeTabs()+`<section class="panel refund-workspace">
@@ -1671,15 +1674,46 @@
     ['person','연구원별 지급 편성'],['project','과제별 지급 편성'],
     ['semester','BK · 기관계정 편성'],['support','지원 대상 · 신청자료'],['stipend','스타이펜드 편성'],['refunds','인건비 환수']
   ];
+  const periodLabel=m=>Number(m.slice(5))+'월';
+  const stipendTerm=()=>S.stipendTerm||'2027-1';
+  function termOptions(){
+    const terms=[['2027-0','2027년 1~2월']];
+    for(let y=2027;y<=2099;y++)for(const t of [1,2])terms.push([y+'-'+t,y+'년 '+t+'학기']);
+    return terms.map(([key,label])=>`<option value="${key}" ${stipendTerm()===key?'selected':''}>${label}</option>`).join('');
+  }
+  function changeTerm(e){
+    S.stipendTerm=e.target.value;S.supportMonth=1;S.gapFrom=S.gapTo=S.gapSelection=null;
+    render();
+  }
+  function getStipendTerm(){
+    const term=stipendTerm();
+    return api('/api/stipend-allocations?year='+term.slice(0,4)+'&semester='+term);
+  }
+  function allocationStart(){
+    if(['semester','support','stipend'].includes(S.allocationMode)){
+      const [year,term]=(S.allocationMode==='semester'?S.semester:stipendTerm()).split('-');
+      return year+({'0':'-01','1':'-03','2':'-09'})[term];
+    }
+    return (S.allocationMode==='refunds'?S.refundYear??S.allocationYear:S.allocationYear)+'-01';
+  }
   function allocationModeTabs(){
     return `<div class="allocation-mode-tabs" role="group" aria-label="인건비 설정 화면">
       ${ALLOCATION_TABS.map(([mode,label])=>`<button type="button" id="allocation-mode-${mode}"
         class="${S.allocationMode===mode?'active':''}" aria-pressed="${S.allocationMode===mode}">${label}</button>`).join('')}
       <button ${S.allocationMode==="support"?"hidden":""} type="button" id="allocation-export-all" class="allocation-export-all">${S.allocationYear}년 랩원 전체 지급편성 Excel</button>
+    </div><div class="allocation-graduates">
+      <label class="graduate-choice"><input id="allocation-hide-graduates" type="checkbox" ${S.allocationShowGraduates?'':'checked'}/> 졸업 인원 숨기기</label>
+      <span>${allocationStart()} 기준 · ${['semester','support','stipend'].includes(S.allocationMode)?'학기 시작 전 졸업자 제외':'조회 기간 시작 전 졸업자 제외'}</span>
     </div>`;
   }
   let allocationSwitchPending=false;
   function bindAllocationModeTabs(){
+    $('allocation-hide-graduates').onchange=e=>{
+      if(document.querySelector('.stipend-cell')&&[...document.querySelectorAll('.stipend-cell')].some(x=>x.value.trim()!==x.dataset.original)
+        &&!confirm('저장하지 않은 스타이펜드 입력이 사라집니다. 목록을 바꿀까요?')){e.target.checked=!e.target.checked;return;}
+      S.allocationShowGraduates=!e.target.checked;
+      render();
+    };
     const exportAll=$('allocation-export-all');
     if(exportAll)exportAll.onclick=()=>{openFile(`/api/exports/allocations/all/${S.allocationYear}`);};
     for(const [mode] of ALLOCATION_TABS){
@@ -1712,7 +1746,7 @@
   }
   const pickerLabel=p=>p?`<span class="pp-name">${esc(p.name)}</span><span class="pp-sponsor">${esc(p.sponsor||'')}</span>`:'';
   // Per-project view: program allocation per researcher x month only (no iRIMS comparison).
-  async function projectAllocationPage(){
+  async function projectAllocationPage(visible){
     const ps=projectChoices((await api('/api/projects')).filter(p=>!p.deleted_at),S.allocationYear);
     if(!ps.some(p=>p.id===S.allocationProjectId))S.allocationProjectId=ps[0]?.id||null;
     if(!S.allocationProjectId){
@@ -1721,8 +1755,10 @@
     }
     const pid=S.allocationProjectId;
     const report=await api(`/api/projects/${pid}/allocation-summary?year=${S.allocationYear}`);
-    const total=report.totals||{};
-    const people=report.people.filter(p=>p.totals.program_plan_krw!=null||p.totals.refund_completed_krw);
+    const people=report.people.filter(visible).filter(p=>p.totals.program_plan_krw!=null||p.totals.refund_completed_krw);
+    const sum=values=>values.some(v=>v!=null)?values.reduce((t,v)=>t+(v??0),0):null;
+    const total=Object.fromEntries(['program_plan_krw','refund_completed_krw','net_program_plan_krw'].map(key=>[key,sum(people.map(p=>p.totals[key]))]));
+    report.monthly.forEach((m,i)=>m.program_plan_krw=sum(people.map(p=>p.months[i].program_plan_krw)));
     const cell=v=>`<td class="right">${amountOrDash(v)}</td>`;
     const body=people.map(p=>`<tr><th scope="row">${esc(p.name)}</th>${p.months.map(m=>cell(m.program_plan_krw)).join('')}
       <td class="right"><strong>${amountOrDash(p.totals.program_plan_krw)}</strong></td></tr>`).join('');
@@ -1771,19 +1807,21 @@
 
   // Hotel-style source allocation range selection.
   async function allocationPage(){
-    if(S.allocationMode==='refunds')return refundAllocationPage();
-    if(S.allocationMode==='project')return projectAllocationPage();
-    if(S.allocationMode==='semester')return semesterAllocationPage();
-    if(S.allocationMode==='support')return supportPage();
-    if(S.allocationMode==='stipend')return stipendAllocationPage();
-    const year=S.allocationYear,showAll=S.allocationShowGraduates;
-    const [all,annual]=await Promise.all([
-      api('/api/researchers?sort=registered&graduation_view=ALL'),
-      showAll?null:api(`/api/annual-salary?year=${year}`)
-    ]);
-    if(year!==S.allocationYear||showAll!==S.allocationShowGraduates||S.allocationMode!=='person'||S.tab!=='allocation')return;
-    const funded=new Set(annual?.people.filter(p=>p.has_payroll_activity).map(p=>p.researcher_id));
-    const persons=all.filter(p=>showAll||!p.is_graduated||funded.has(p.id));
+    const year=S.allocationYear,showAll=S.allocationShowGraduates,mode=S.allocationMode,first=allocationStart();
+    const all=await api('/api/researchers?sort=registered&graduation_view=ALL');
+    if(year!==S.allocationYear||showAll!==S.allocationShowGraduates||mode!==S.allocationMode||first!==allocationStart()||S.tab!=='allocation')return;
+    // Graduation month is inclusive. A later graduation must not hide earlier semesters.
+    const graduated=new Set(all.filter(p=>{
+      const end=p.graduation_month||p.expected_graduation?.slice(0,7)||(p.manual_graduated?p.payroll_end:null);
+      return end?end<first:!!p.manual_graduated;
+    }).map(p=>p.id));
+    const visible=p=>showAll||!graduated.has(p.researcher_id??p.id);
+    if(mode==='refunds')return refundAllocationPage(visible);
+    if(mode==='project')return projectAllocationPage(visible);
+    if(mode==='semester')return semesterAllocationPage(graduated);
+    if(mode==='support')return supportPage(visible);
+    if(mode==='stipend')return stipendAllocationPage(visible);
+    const persons=all.filter(visible);
     if(!persons.some(p=>p.id===S.allocationResearcher)){
       S.allocationResearcher=persons[0]?.id||null;
       S.rangeStart=S.rangeEnd=S.rangeAnchor=null;
@@ -1791,10 +1829,9 @@
     if(!S.allocationResearcher){
       $('main').innerHTML=allocationModeTabs()+`<section class="panel">
         <div class="inline"><select id="allocation-year" aria-label="조회 연도">${yyyyOptions(year)}</select>
-        <label class="graduate-choice"><input id="allocation-show-graduates-empty" type="checkbox" ${showAll?'checked':''}/> 졸업 인원 표시</label></div>
+        </div>
         <div class="empty">선택한 연도에 표시할 연구원이 없습니다.</div></section>`;
       $('allocation-year').onchange=e=>{S.allocationYear=+e.target.value;render();};
-      $('allocation-show-graduates-empty').onchange=e=>{S.allocationShowGraduates=e.target.checked;render();};
       bindAllocationModeTabs();return;
     }
     const selectedId=S.allocationResearcher;
@@ -1864,7 +1901,6 @@
       <div class="list-header"><h3>연구원별 인건비 지급 편성</h3><div class="inline">
         <label class="allocation-select-unlabeled"><span class="visually-hidden">연도</span><select id="allocation-year" aria-label="조회 연도">${yyyyOptions(S.allocationYear)}</select></label>
         <label class="allocation-select-unlabeled"><span class="visually-hidden">연구원</span><select id="allocation-person" aria-label="연구원 선택">${persons.map(p=>`<option value="${p.id}" ${p.id===S.allocationResearcher?'selected':''}>${esc(p.name)} · ${esc(trackLabel(p.current_internal_track)||p.current_academic_label)}${p.is_graduated?' · 졸업':''}</option>`).join('')}</select></label>
-        <label class="graduate-choice" title="해당 연도에 결정인건비 또는 지급 편성액이 있는 졸업자는 항상 표시됩니다."><input id="allocation-show-graduates" type="checkbox" ${S.allocationShowGraduates?'checked':''}/> 졸업 인원 표시</label>
       </div></div>
       <div class="allocation-overview">
         <div class="allocation-balance-primary ${hasBalance?balanceSignClass(currentBalance):''}">
@@ -1936,7 +1972,6 @@
         $('allocation-export-person').onclick=()=>{openFile(`/api/exports/allocations/researcher/${S.allocationResearcher}/${S.allocationYear}`);};
     $('allocation-year').onchange=e=>{S.allocationYear=Number(e.target.value);S.rangeStart=null;S.rangeEnd=null;S.rangeAnchor=null;render();};
     $('allocation-person').onchange=e=>{S.allocationResearcher=Number(e.target.value);S.rangeStart=null;S.rangeEnd=null;S.rangeAnchor=null;render();};
-    $('allocation-show-graduates').onchange=e=>{S.allocationShowGraduates=e.target.checked;render();};
     $('allocation-source').onchange=e=>{S.allocationSource=Number(e.target.value);S.rangeStart=null;S.rangeEnd=null;S.rangeAnchor=null;render();};
     document.querySelectorAll('[data-source-pick]').forEach(b=>b.onclick=()=>{S.allocationSource=Number(b.dataset.sourcePick);render();});
     const monthEls=[...document.querySelectorAll('[data-allocation-month]')];
@@ -2066,7 +2101,7 @@
   // changed cells are sent; the server stores them as ordinary allocations.
   function annualSupport(data,options){
     const year=data.year,editable=canEdit();
-    const months=Array.from({length:12},(_,i)=>i+1);
+    const months=data.months.map((_,i)=>i+1);
     const gap=m=>m.suggested==null?null:Math.max(0,m.suggested-(m.amount_krw||0));
     const sum=list=>list.reduce((a,b)=>a+(b||0),0);
     const totals=months.map(n=>sum(data.people.map(p=>gap(p.months[n-1]))));
@@ -2079,19 +2114,19 @@
       return `<tr><th scope="row" class="annual-name"><label>${editable?`<input type="checkbox" checked data-gap-person="${p.id}">`:''}${esc(p.name)}</label></th>${cells}<td class="annual-sum">${money(sum(p.months.map(gap)))}</td></tr>`;
     }).join('');
     return `<section class="panel gap-year">
-      <div class="list-header"><h3>연간 스타이펜드 부족분</h3><div class="actionbar">
-      <select aria-label="대상 연도" id="gap-year">${yyyyOptions(year)}</select><button id="gap-detail">월별 상세</button></div></div>
+      <div class="list-header"><h3>학기별 스타이펜드 부족분</h3><div class="actionbar">
+      <select aria-label="대상 학기" id="gap-year">${termOptions()}</select><button id="gap-detail">월별 상세</button></div></div>
       <div class="gap-tools">
         <label>반영 기간 <select aria-label="반영 시작월" id="gap-from">${options(S.gapFrom||1)}</select></label>
-        <span>~</span><select aria-label="반영 종료월" id="gap-to">${options(S.gapTo||12)}</select>
+        <span>~</span><select aria-label="반영 종료월" id="gap-to">${options(S.gapTo||months.length)}</select>
         <span id="gap-count" aria-live="polite"></span>
         ${editable?'<button class="primary" id="gap-save" disabled>부족분 일괄 반영</button>':''}
       </div>
       <p class="explain">박사 1,100,000원 · 석사 800,000원 기준에서 과제, BK, 기관계정과 이미 편성한 스타이펜드를 뺀 부족분입니다. 월 제목을 누르면 계산 내역을 볼 수 있습니다.</p>
-      <div class="gap-note">단위 원 · 0원 충족 · — 대상 외 또는 보류 · * 변경 잠금 · 총합은 연간 기준</div>
+      <div class="gap-note">단위 원 · 0원 충족 · — 대상 외 또는 보류 · * 변경 잠금 · 총합은 선택 기간 기준</div>
       <div class="table-wrap annual-grid"><table><thead><tr><th class="annual-name"><label>${editable?'<input type="checkbox" id="gap-all" aria-label="전체 연구원 선택" checked>':''}연구원</label></th>
-      ${months.map(n=>`<th><button data-gap-month="${n}">${n}월</button></th>`).join('')}<th class="annual-sum">총합</th></tr></thead>
-      <tbody>${rows||'<tr><td colspan="14">해당 연도에 조회할 인원이 없습니다.</td></tr>'}
+      ${months.map(n=>`<th><button data-gap-month="${n}">${data.labels[n-1]}</button></th>`).join('')}<th class="annual-sum">총합</th></tr></thead>
+      <tbody>${rows||'<tr><td colspan="8">해당 학기에 조회할 인원이 없습니다.</td></tr>'}
       <tr class="annual-total"><th class="annual-name">월별 합계</th>${totals.map(v=>`<th>${money(v)}</th>`).join('')}<th class="annual-sum">${money(sum(totals))}</th></tr></tbody></table></div>
       </section>`;
   }
@@ -2099,10 +2134,10 @@
   function bindAnnualSupport(data){
     const showMonth=n=>{S.supportMonth=n;S.supportDetail=true;render();};
     $('gap-detail').onclick=()=>showMonth(S.supportMonth||1);
-    $('gap-year').onchange=e=>{S.allocationYear=+e.target.value;render();};
+    $('gap-year').onchange=changeTerm;
     document.querySelectorAll('[data-gap-month]').forEach(b=>b.onclick=()=>showMonth(+b.dataset.gapMonth));
     const picks=[...document.querySelectorAll('[data-gap-person]')],all=$('gap-all'),save=$('gap-save');
-    if(S.gapSelection?.year===data.year){
+    if(S.gapSelection?.term===data.semester){
       for(const x of picks)x.checked=S.gapSelection.ids.includes(x.dataset.gapPerson);
     }
     function refresh(){
@@ -2110,7 +2145,7 @@
       const table=document.querySelector('.gap-year table');
       for(const row of table.rows)for(const c of row.cells)c.classList.toggle('gap-range',c.cellIndex>=start&&c.cellIndex<=end);
       const selected=picks.filter(x=>x.checked);
-      if(all)S.gapSelection={year:data.year,ids:selected.map(x=>x.dataset.gapPerson)};
+      if(all)S.gapSelection={term:data.semester,ids:selected.map(x=>x.dataset.gapPerson)};
       if(all){all.checked=selected.length===picks.length;all.indeterminate=selected.length>0&&!all.checked;}
       const changes=[],lines=[];
       let total=0,empty=0;
@@ -2130,11 +2165,11 @@
       if(!save)return;
       save.disabled=!changes.length;
       save.onclick=async()=>{
-        if(!confirm([`${data.year}년 ${start}~${end}월 · ${changes.length}건에 ${money(total)}을 추가할까요?`,...lines,
+        if(!confirm([`${data.months[start-1]} ~ ${data.months[end-1]} · ${changes.length}건에 ${money(total)}을 추가할까요?`,...lines,
           empty?`과제·BK·기관계정 편성액이 0원인 ${empty}건도 포함됩니다.`:''].join('\n')))return;
         save.disabled=true;
         try{
-          await api('/api/stipend-allocations',{year:data.year,changes,apply_gap:true,expected_revisions:data.revisions});
+          await api('/api/stipend-allocations',{year:data.year,semester:data.semester,changes,apply_gap:true,expected_revisions:data.revisions});
           notify(`${changes.length}건에 ${money(total)}을 추가했습니다.`);await render();
         }catch(e){notify(explainError(e),true);refresh();}
       };
@@ -2144,11 +2179,22 @@
     refresh();
   }
 
-  async function supportPage(){
-    const year=S.allocationYear, data=await api('/api/stipend-allocations?year='+year);
-    data.people=data.people.filter(p=>!p.manual_only);
-    const mo=S.supportMonth??=Number(S.month.slice(-2));
-    const options=n=>Array.from({length:12},(_,i)=>`<option value="${i+1}" ${n===i+1?'selected':''}>${i+1}월</option>`).join('');
+  async function supportPage(visible){
+    const data=await getStipendTerm();
+    data.people=data.people.filter(visible);
+    data.labels=data.months.map(m=>+m.slice(0,4)===data.year?periodLabel(m):m.slice(0,4)+'년 '+periodLabel(m));
+    const mo=S.supportMonth??=1,year=+data.months[mo-1].slice(0,4),calendarMonth=+data.months[mo-1].slice(5);
+    const options=n=>data.labels.map((label,i)=>`<option value="${i+1}" ${n===i+1?'selected':''}>${label}</option>`).join('');
+    const exportOptions=value=>Array.from({length:data.semester.endsWith('-2')?14:12},(_,i)=>{
+      const m=(data.year+Math.floor(i/12))+'-'+String(i%12+1).padStart(2,'0');
+      return `<option value="${m}" ${m===value?'selected':''}>${m.slice(0,4)}년 ${periodLabel(m)}</option>`;
+    }).join('');
+    const exportBar=`<section class="aid-download">
+      <div class="aid-download-row"><strong>담당자용 신청자료</strong>
+      <span class="aid-period"><select id="aid-start" aria-label="추출 시작월">${exportOptions(data.months[mo-1])}</select>~
+      <select id="aid-end" aria-label="추출 종료월">${exportOptions(data.months[mo-1])}</select></span>
+      <button type="button" class="primary" id="aid-export">신청자료 Excel 다운로드</button></div>
+      <details><summary>설명 보기</summary><p>풀링제 · 기관계정 · 스타이펜드 3개 시트로 내보냅니다. 풀링제는 체크한 국가과제만 과제별로 표시합니다. 졸업 인원 숨기기와 관계없이 선택 기간에 저장한 편성액만 포함합니다. 아직 반영하지 않은 권장액은 제외됩니다.</p></details></section>`;
     const people=data.people.map(p=>({...p,...p.months[mo-1]})).filter(p=>p.editable||p.amount_krw||p.institution);
     const change=p=>(p.suggested??0)-(p.amount_krw||0);
     const selectable=p=>canEdit()&&!p.locked&&p.suggested!=null&&change(p)!==0;
@@ -2163,9 +2209,9 @@
         <td>${money(p.amount_krw||0)}</td><td class="gap-value">${money(p.suggested)}</td>
         <td>${p.locked?'변경 잠금':selectable(p)?`<label><input type="checkbox" class="gap-pick" value="${p.id}" aria-label="${esc(p.name)} 반영"> ${diff>0?'+':''}${money(diff)}</label>`:diff===0&&p.suggested!=null?'일치':'—'}</td></tr>`;
     }).join('');
-    $('main').innerHTML=allocationModeTabs()+(S.supportDetail?`<section class="panel aid">
+    $('main').innerHTML=allocationModeTabs()+exportBar+(S.supportDetail?`<section class="panel aid">
       <div class="list-header"><h3>기관계정 · 스타이펜드 대상 확인</h3>
-      <div class="actionbar"><button id="gap-back">연간 부족분</button><select aria-label="조회 연도" id="aid-year">${yyyyOptions(year)}</select>
+      <div class="actionbar"><button id="gap-back">학기별 부족분</button><select aria-label="조회 학기" id="aid-year">${termOptions()}</select>
       <select aria-label="조회 월" id="aid-month">${options(mo)}</select></div></div>
       <div class="aid-summary"><span>기관계정 편성 <b>${people.filter(p=>p.institution).length}명</b></span>
       <span>스타이펜드 대상 <b>${people.filter(p=>p.suggested).length}명</b></span>
@@ -2177,37 +2223,35 @@
       ${canEdit()?`<div class="actionbar"><button id="aid-all">부족분만 선택</button><button id="aid-none">선택 해제</button>
       <button id="aid-apply" class="primary" disabled>선택한 인원 반영</button></div>`:''}
       <p class="muted small">선택한 월의 스타이펜드를 권장액으로 변경합니다. 기존 금액을 줄이려면 해당 행을 직접 선택하세요. 미편성 월은 재원 합계가 0원이므로 과제와 BK 편성을 먼저 확인하세요.</p>
-      </section>`:annualSupport(data,options))+`
-      <section class="panel aid"><div class="list-header"><h3>담당자용 신청자료 · ${year}년</h3>
-      <div class="actionbar"><select id="aid-start" aria-label="추출 시작월">${options(mo)}</select> ~
-      <select id="aid-end" aria-label="추출 종료월">${options(mo)}</select><button class="primary" id="aid-export">신청자료 Excel 다운로드</button></div></div>
-      <p class="explain">풀링제 · 기관계정 · 스타이펜드 3개 시트에 저장한 편성액만 포함합니다. 풀링제는 체크한 국가과제만 과제별로 표시합니다. 미반영 권장액은 포함되지 않습니다.</p></section>`;
+      </section>`:annualSupport(data,options));
     bindAllocationModeTabs();
     if(S.supportDetail){
     $('gap-back').onclick=()=>{S.supportDetail=false;render();};
-    $('aid-year').onchange=e=>{S.allocationYear=+e.target.value;render();};
+    $('aid-year').onchange=changeTerm;
     $('aid-month').onchange=e=>{S.supportMonth=+e.target.value;render();};
     }
+    $('aid-start').onchange=()=>{if($('aid-end').value<$('aid-start').value)$('aid-end').value=$('aid-start').value;};
     $('aid-export').onclick=()=>{
-      const a=+$('aid-start').value,b=+$('aid-end').value;
-      if(a>b)return notify('시작월과 종료월을 확인하세요.',true);
-      openFile(`/api/exports/applications/${year}?start=${a}&end=${b}`);
+      const a=$('aid-start').value,b=$('aid-end').value;
+      if(a>b||(+b.slice(0,4)- +a.slice(0,4))*12+Number(b.slice(5))-Number(a.slice(5))>=12)
+        return notify('시작월부터 최대 12개월까지 선택하세요.',true);
+      openFile(`/api/exports/applications/${a.slice(0,4)}?start=${+a.slice(5)}&end=${+b.slice(5)}&end_year=${b.slice(0,4)}`);
     };
     if(!S.supportDetail)return bindAnnualSupport(data);
     if(!canEdit())return;
     const picks=[...document.querySelectorAll('.gap-pick')],apply=$('aid-apply');
     const person=x=>people.find(p=>p.id===+x.value);
     const selected=()=>picks.filter(x=>x.checked).map(person);
-    const refresh=()=>{const n=selected().length;apply.disabled=!n;apply.textContent=n?`${mo}월 · ${n}명 반영`:'선택한 인원 반영';};
+    const refresh=()=>{const n=selected().length;apply.disabled=!n;apply.textContent=n?`${calendarMonth}월 · ${n}명 반영`:'선택한 인원 반영';};
     picks.forEach(x=>x.onchange=refresh);
     $('aid-all').onclick=()=>{picks.forEach(x=>x.checked=change(person(x))>0);refresh();};
     $('aid-none').onclick=()=>{picks.forEach(x=>x.checked=false);refresh();};
     apply.onclick=async()=>{
       const list=selected();
-      if(!list.length||!confirm(`${year}년 ${mo}월 스타이펜드를 변경할까요?\n`+list.map(p=>`${p.name}  ${money(p.amount_krw||0)} → ${money(p.suggested)}`).join('\n')))return;
+      if(!list.length||!confirm(`${year}년 ${calendarMonth}월 스타이펜드를 변경할까요?\n`+list.map(p=>`${p.name}  ${money(p.amount_krw||0)} → ${money(p.suggested)}`).join('\n')))return;
       apply.disabled=true;
       try{
-        await api('/api/stipend-allocations',{year,apply_gap:true,expected_revisions:data.revisions,
+        await api('/api/stipend-allocations',{year:data.year,semester:data.semester,apply_gap:true,expected_revisions:data.revisions,
           changes:list.map(p=>({researcher_id:p.id,month:mo,amount_krw:p.suggested}))});
         notify('스타이펜드 편성에 반영했습니다.');await render();
       }catch(e){notify(explainError(e),true);refresh();}
@@ -2215,28 +2259,28 @@
   }
 
 
-  async function stipendAllocationPage(){
-    const data=await api(`/api/stipend-allocations?year=${S.allocationYear}`);
+  async function stipendAllocationPage(visible){
+    const data=await getStipendTerm();
     const editable=canEdit();
-    const body=data.people.filter(p=>!p.manual_only||S.stipendGraduates).map(p=>{
+    const body=data.people.filter(visible).map(p=>{
       const total=p.months.reduce((t,m)=>t+(m.amount_krw||0),0);
       return `<tr><th scope="row" class="source-name-sticky">${esc(p.name)}</th>${p.months.map((m,i)=>`<td>
         <input type="number" class="stipend-cell" min="0" step="1" data-rid="${p.id}" data-month="${i+1}"
-          data-original="${m.amount_krw??''}" value="${m.amount_krw??''}" aria-label="${esc(p.name)} ${i+1}월 스타이펜드"
+          data-original="${m.amount_krw??''}" value="${m.amount_krw??''}" aria-label="${esc(p.name)} ${m.month} 스타이펜드"
           ${editable&&(m.editable||(m.manual_only&&S.stipendGraduates))?'':'disabled'} placeholder="${m.editable?'':'—'}" /></td>`).join('')}
         <td class="right"><strong>${money(total)}</strong></td></tr>`;
-    }).join('')||'<tr><td colspan="14" class="empty">선택한 연도에 인건비 대상 연구원이 없습니다.</td></tr>';
+    }).join('')||'<tr><td colspan="8" class="empty">선택한 학기에 인건비 대상 연구원이 없습니다.</td></tr>';
     $('main').innerHTML=allocationModeTabs()+`<section class="panel stipend-workspace"><div class="list-header"><h3>스타이펜드 편성</h3>
-      <label class="semester-choose">대상 연도<select id="stipend-year">${yyyyOptions(S.allocationYear)}</select></label></div>
+      <label class="semester-choose">대상 학기<select id="stipend-year">${termOptions()}</select></label></div>
       <label class="graduate-choice"><input id="stipend-graduates" type="checkbox" ${S.stipendGraduates?'checked':''}/> 졸업 후 수동 편성 허용</label>
       <p class="explain">부족분 자동 계산은 ‘지원 대상 · 신청자료’에서 할 수 있습니다. 여기에서는 월별 금액(원)을 직접 입력하세요. 저장하면 연구원별 지급 편성의 재원 '스타이펜드'로 반영되어 편성합계·초과/부족에 포함됩니다. 칸을 비우면 편성이 해제됩니다.</p>
-      <div class="table-wrap stipend-table"><table><thead><tr><th class="source-name-sticky">연구원</th>${Array.from({length:12},(_,i)=>`<th>${i+1}월</th>`).join('')}<th>연간합계</th></tr></thead>
+      <div class="table-wrap stipend-table"><table><thead><tr><th class="source-name-sticky">연구원</th> ${data.months.map(m=>`<th>${+m.slice(0,4)===data.year?'':m.slice(0,4)+'년 '}${periodLabel(m)}</th>`).join('')}<th>기간 합계</th></tr></thead>
         <tbody>${body}</tbody></table></div>
       ${editable?`<div class="actionbar"><button type="button" id="stipend-save" class="primary">변경한 칸 저장</button><span class="muted small" id="stipend-dirty">변경 없음</span></div>`:''}
       </section>`;
     bindAllocationModeTabs();
     $('stipend-graduates').onchange=e=>{S.stipendGraduates=e.target.checked;render();};
-    $('stipend-year').onchange=e=>{S.allocationYear=Number(e.target.value);render();};
+    $('stipend-year').onchange=changeTerm;
     const changes=()=>[...document.querySelectorAll('.stipend-cell')].filter(x=>x.value.trim()!==x.dataset.original);
     document.querySelectorAll('.stipend-cell').forEach(x=>x.oninput=()=>{
       x.classList.toggle('changed',x.value.trim()!==x.dataset.original);
@@ -2249,14 +2293,14 @@
         return {researcher_id:Number(x.dataset.rid),month:Number(x.dataset.month),amount_krw:raw===''?null:Number(raw)};
       });
       if(!list.length)throw Error('변경한 칸이 없습니다.');
-      const result=await api('/api/stipend-allocations',{year:S.allocationYear,changes:list,expected_revisions:data.revisions});
+      const result=await api('/api/stipend-allocations',{year:data.year,semester:data.semester,changes:list,expected_revisions:data.revisions});
       notify(`스타이펜드 ${result.changed_cells}칸을 저장했습니다.`);await render();
     }catch(e){notify(explainError(e),true);}};
   }
 
   // Safe semester batch editing. All changes are staged by a read-only
   // preview; the backend enforces month/revision conflicts atomically.
-  async function semesterAllocationPage(){
+  async function semesterAllocationPage(graduated){
     const config=await api('/api/semester-allocations/options');
     if(!config.semesters.some(x=>x.value===S.semester))S.semester=config.semesters[0].value;
     const selected=config.semesters.find(x=>x.value===S.semester);
@@ -2264,7 +2308,7 @@
     const labels={BK_MASTER:'석사',BK_DOCTOR:'박사 재학',BK_COMPLETED:'박사 수료',INSTITUTION_MASTER:'석사',INSTITUTION_DOCTOR:'박사'};
     const keys=Object.keys(labels),kinds=['BK','INSTITUTION'];
     const ratesFor=k=>keys.filter(key=>key.startsWith(k+'_'));
-    const cells=persons.map(p=>`<tr><th scope="row">${esc(p.name)}</th>${kinds.map(k=>`<td class="semester-entry" data-rid="${p.id}" data-kind="${k}">
+    const cells=persons.map(p=>`<tr ${graduated.has(p.id)?'data-graduated':''}><th scope="row">${esc(p.name)}${graduated.has(p.id)?'<small> · 졸업</small>':''}</th>${kinds.map(k=>`<td class="semester-entry" data-rid="${p.id}" data-kind="${k}">
       <div class="rate-picks" role="radiogroup" aria-label="${esc(p.name)} ${kindLabel(k)}">
       ${['',...ratesFor(k),'manual'].map(key=>`<label><input type="radio" name="rate-${p.id}-${k}" value="${key}" ${!key?'checked':''}>
         <span>${!key?'미적용':key==='manual'?'직접 입력':labels[key]}${labels[key]?`<small data-price="${key}">${money(config.rates[key])}</small>`:''}</span></label>`).join('')}
@@ -2292,6 +2336,12 @@
       $('semester-preview-result').replaceChildren();
     }
     invalidate();
+    function filterSemester(){
+      document.querySelectorAll('.semester-table [data-graduated]').forEach(row=>row.hidden=!S.allocationShowGraduates);
+      invalidate();
+    }
+    filterSemester();
+    $('allocation-hide-graduates').onchange=e=>{S.allocationShowGraduates=!e.target.checked;filterSemester();};
     const dirty=()=>keys.some(key=>form.elements[key].valueAsNumber!==config.rates[key]);
     form.oninput=invalidate;
     form.onreset=()=>{$('rate-editor').open=false;invalidate();};
@@ -2320,6 +2370,7 @@
     const collect=()=>{
       if(dirty()){$('rate-editor').open=true;throw Error('변경한 기준액을 저장하거나 취소하세요.');}
       return entries.flatMap(cell=>{
+        if(cell.closest('tr').hidden)return [];
         const key=cell.querySelector('input:checked').value;
         if(!key)return [];
         const manual=key==='manual';

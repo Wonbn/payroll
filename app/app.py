@@ -4845,16 +4845,19 @@ def support_cell(c,r,m,v,amounts):
 
 
 @app.get('/api/exports/applications/{year}')
-def export_applications(year:int,start:int=1,end:int=12,u=Depends(current_user)):
+def export_applications(year:int,start:int=1,end:int=12,u=Depends(current_user),end_year:int|None=None):
     allowed(u,'ADMIN','APPROVER')
     year=annual_year(year)
-    if not 1<=start<=end<=12:raise HTTPException(422,'추출 월 범위를 확인하세요.')
+    last_year=year if end_year is None else annual_year(end_year)
+    if not (1<=start<=12 and 1<=end<=12 and 0<=(last_year-year)*12+end-start<12):raise HTTPException(422,'추출 월 범위를 확인하세요.')
     from openpyxl.utils import get_column_letter
-    months=list(range(start,end+1))
+    months=list(iter_months(f'{year}-{start:02d}',f'{last_year}-{end:02d}'))
+    period=f'{year}년 {start}~{end}월' if year==last_year else f'{year}년 {start}월 ~ {last_year}년 {end}월'
+    suffix=f'{end:02d}' if year==last_year else f'{last_year}_{end:02d}'
     groups={'풀링제':{},'기관계정':{},'스타이펜드':{}}
     with db() as c:
         for i,mo in enumerate(months):
-            v=best_version(c,f'{year}-{mo:02d}')
+            v=best_version(c,mo)
             if not v:continue
             for row in rows(c,"""SELECT r.id,r.name,s.kind,p.id pid,p.name project,pl.amount_krw amount
               FROM plans pl JOIN researchers r ON r.id=pl.researcher_id JOIN sources s ON s.id=pl.source_id
@@ -4872,11 +4875,11 @@ def export_applications(year:int,start:int=1,end:int=12,u=Depends(current_user))
         sheet.sheet_properties.tabColor=color
         pool=title=='풀링제'
         labels=['연구원']+(['과제명'] if pool else [])
-        headers=labels+[f'{mo}월' for mo in months]+['합계']
+        headers=labels+[f'{int(mo[-2:])}월' if year==last_year else mo for mo in months]+['합계']
         n=len(headers)
         sheet.sheet_view.showGridLines=False
         sheet.merge_cells(start_row=1,start_column=1,end_row=1,end_column=n)
-        sheet['A1']=f'{year}년 {start}~{end}월   |   {title} 신청 내역    (저장된 지급 편성액 · 원)'
+        sheet['A1']=f'{period}   |   {title} 신청 내역    (저장된 지급 편성액 · 원)'
         sheet['A1'].font=Font(size=14,bold=True,color=color)
         sheet.row_dimensions[1].height=34
         sheet.append(headers)
@@ -4910,17 +4913,27 @@ def export_applications(year:int,start:int=1,end:int=12,u=Depends(current_user))
     book.save(out)
     out.seek(0)
     return StreamingResponse(out,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        headers={'Content-Disposition':f'attachment; filename="FEM_applications_{year}_{start:02d}-{end:02d}.xlsx"','Cache-Control':'no-store'})
+        headers={'Content-Disposition':f'attachment; filename="FEM_applications_{year}_{start:02d}-{suffix}.xlsx"','Cache-Control':'no-store'})
 
+
+
+def stipend_months(year,semester):
+    if semester is None:
+        return [f'{year:04d}-{i:02d}' for i in range(1,13)]
+    if semester=='2027-0' and year==2027:
+        return ['2027-01','2027-02']
+    if not isinstance(semester,str) or not semester.startswith(str(year)+'-'):
+        raise HTTPException(422,'편성 학기를 확인하세요.')
+    return list(iter_months(*active_semester_range(semester)))
 
 
 @app.get('/api/stipend-allocations')
-def stipend_allocations(year:int=2027,u=Depends(current_user)):
+def stipend_allocations(year:int=2027,u=Depends(current_user),semester:str|None=None):
     allowed(u,'ADMIN','APPROVER')
     year=annual_year(year)
     with db() as c:
         sid=stipend_source(c)['id']
-        months=[f'{year:04d}-{i:02d}' for i in range(1,13)]
+        months=stipend_months(year,semester)
         versions={m:best_version(c,m) for m in months}
         revisions={m:(v['edit_revision'] if v and v['status']=='DRAFT' else 0) for m,v in versions.items()}
         amounts={m:support_month(c,m,v) for m,v in versions.items()}
@@ -4937,13 +4950,14 @@ def stipend_allocations(year:int=2027,u=Depends(current_user)):
                 people.append({'id':r['id'],'name':r['name'],'months':cells})
             elif any(x['manual_only'] for x in cells):
                 people.append({'id':r['id'],'name':r['name'],'manual_only':True,'months':cells})
-    return {'year':year,'source_id':sid,'revisions':revisions,'people':people}
+    return {'year':year,'months':months,'semester':semester,'source_id':sid,'revisions':revisions,'people':people}
 
 
 @app.post('/api/stipend-allocations')
 def save_stipend_allocations(p:dict,u=Depends(current_user)):
     allowed(u,'ADMIN')
     year=annual_year(p.get('year') if type(p.get('year')) is int else 0)
+    months=stipend_months(year,p.get('semester'))
     items=p.get('changes');expected=p.get('expected_revisions')
     if not isinstance(items,list) or not items or len(items)>2000:
         raise HTTPException(422,'변경된 스타이펜드 칸이 없습니다.')
@@ -4955,10 +4969,10 @@ def save_stipend_allocations(p:dict,u=Depends(current_user)):
         for item in items:
             if not isinstance(item,dict):raise HTTPException(422,'편성 항목이 올바르지 않습니다.')
             rid=item.get('researcher_id');mo=item.get('month')
-            if type(rid) is not int or type(mo) is not int or not 1<=mo<=12:
-                raise HTTPException(422,'연구원과 월(1~12)을 확인해 주세요.')
+            if type(rid) is not int or type(mo) is not int or not 1<=mo<=len(months):
+                raise HTTPException(422,'연구원과 편성 기간을 확인해 주세요.')
             amount=None if item.get('amount_krw') is None else money(item['amount_krw'])
-            m=operational_month(f'{year:04d}-{mo:02d}')
+            m=operational_month(months[mo-1])
             r=one(c,'SELECT * FROM researchers WHERE id=? AND deleted_at IS NULL',(rid,))
             if amount is not None and not can_allocate(c,r,m):
                 raise HTTPException(422,f"{r['name']} · {m}: 인건비 대상 기간이 아닙니다.")

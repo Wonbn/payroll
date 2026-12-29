@@ -1289,3 +1289,22 @@ button,.panel button{font-size:14px;line-height:1.35;}
 .semester-entry .semester-amount{margin-top:6px}
 .semester-table tr>:nth-child(3){width:39%}
 .rate-picks small{max-width:100%;overflow-wrap:anywhere;white-space:normal;text-align:center}
+
+.allocation-graduates{display:flex;align-items:center;flex-wrap:wrap;gap:8px 15px;margin:0 0 14px}
+.allocation-graduates .graduate-choice{margin:0;font-size:14px;font-weight:750;color:#24465d}
+.allocation-graduates span{color:#577089;font-size:13px}
+.semester-table tr[hidden]{display:none}
+
+.gap-year .gap-tools select:is(#gap-from,#gap-to){font-size:14px;font-weight:700;color:#24465d;width:135px}
+.stipend-table table{width:100%;min-width:910px}
+.gap-year .annual-grid :is(td,th):not(.annual-name,.annual-sum){font-size:14px}
+
+.aid-download{position:relative;border:1px solid #cddfe6;background:#f1f8fa;padding:12px 16px;border-radius:12px;margin:0 0 16px}
+.aid-download-row,.aid-period{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.aid-download-row strong{font-size:16px;color:#184966;margin-right:auto;padding-right:94px}
+.aid-download select{width:140px;min-height:38px;font-weight:700}
+.aid-download #aid-export{min-height:40px;background:#197189;border-color:#197189;color:white}
+.aid-download #aid-export:hover{background:#135673}
+.aid-download summary{position:absolute;left:171px;top:22px;cursor:pointer;font-size:13px;color:#315d74;font-weight:650}
+.aid-download details p{margin:12px 0 0;border-top:1px solid #cddfe6;padding-top:10px;color:#38596d;line-height:1.6;font-size:14px}
+@media(max-width:1100px){.aid-download summary{position:static;margin-top:8px}.aid-download-row strong{padding-right:0}}
