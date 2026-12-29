@@ -1240,3 +1240,29 @@ button,.panel button{font-size:14px;line-height:1.35;}
 .annual-grid .annual-part-row.funding-total .annual-part-label{padding-left:16px}
 .annual-grid .annual-part-row.funding-item td{background:#effaf8;color:#195f5b}
 @media(max-width:900px){.first-preview{position:fixed;bottom:8px;left:8px;right:8px;text-align:center;z-index:80;pointer-events:none}}
+
+/* Keep all twelve columns aligned while separating each researcher's details. */
+#annual-grid-body .person-summary{cursor:pointer}
+#annual-grid-body .person-summary td{
+  font-weight:700;color:#1b3953;background:#f5f8fc;
+  border-bottom:1px solid #cad9e6;padding-block:11px;
+}
+#annual-grid-body .person-summary .annual-name{box-shadow:inset 4px 0 #96b3ca}
+#annual-grid-body .person-summary .annual-person-toggle{font-size:16px;color:inherit;background:transparent}
+#annual-grid-body .person-summary small{margin-left:18px;color:#587187;font-weight:500}
+#annual-grid-body .person-summary .annual-sum{background:#e2eef8;color:#124d74;font-weight:850}
+#annual-grid-body .person-summary:hover td{background:#e1effa}
+#annual-grid-body .annual-part-row + .person-summary td{border-top:9px solid #fff}
+#annual-grid-body .person-summary:has([aria-expanded=true]) td{
+  background:#254e72;color:white;border-bottom-color:#254e72;
+}
+#annual-grid-body .person-summary:has([aria-expanded=true]) .annual-name{
+  box-shadow:inset 5px 0 #59c5dd;border-right-color:#476d8d;
+}
+#annual-grid-body .person-summary:has([aria-expanded=true]) small{color:#d6e9fa}
+#annual-grid-body .person-summary:has([aria-expanded=true]) .annual-sum{background:#193e60;border-left-color:#476d8d}
+#annual-grid-body .annual-part-row .annual-name{box-shadow:inset 4px 0 #8daec9}
+#annual-grid-body .annual-part-row:is(.funding-total,.funding-item) .annual-name{box-shadow:inset 4px 0 #55a69e}
+#annual-grid-body .annual-part-row:has(+ .person-summary,+ .annual-total) td{border-bottom:2px solid #aec4d6}
+#annual-grid-body .person-summary td.calculation-error{background:#fff1e6;color:#9f523a}
+#annual-grid-body .annual-person-toggle:focus-visible{outline:2px solid currentColor;outline-offset:4px}

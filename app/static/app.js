@@ -1417,7 +1417,7 @@
         <div class="annual-unit-note">이름을 누르면 결정 내역과 지급 편성이 펼쳐집니다 · 월별 단위 만원 · — 자료 없음</div></div>
       <div class="table-wrap annual-grid"><table><thead><tr><th class="annual-name">연구원</th>
         ${Array.from({length:12},(_,i)=>`<th>${i+1}월</th>`).join('')}<th class="annual-sum">총합</th></tr></thead>
-        <tbody id="annual-grid-body">${rows.map(r=>`<tr><td class="annual-name"><button type="button" class="annual-person-toggle" data-annual-parts="${r.researcher_id}" aria-expanded="false" aria-label="${esc(r.name)} 결정인건비 및 지급 편성 펼치기">${esc(r.name)}</button>${r.graduation_month?`<small>${esc(r.graduation_month)} 졸업</small>`:''}</td>
+        <tbody id="annual-grid-body">${rows.map(r=>`<tr class="person-summary"><td class="annual-name"><button type="button" class="annual-person-toggle" data-annual-parts="${r.researcher_id}" aria-expanded="false" aria-label="${esc(r.name)} 결정인건비 및 지급 편성 상세">${esc(r.name)}</button>${r.graduation_month?`<small>${esc(r.graduation_month)} 졸업</small>`:''}</td>
           ${r.months.map(cell=>`<td class="annual-money ${cell.source==='IMPORTED'?'historical':''} ${cell.source==='ERROR'?'calculation-error':''}" title="${esc(cell.error||cell.month+' · '+(cell.amount_krw===null?'자료 없음':money(cell.amount_krw)))}">${cell.source==='ERROR'?'확인':inManwon(cell.amount_krw,4)}</td>`).join('')}
           <td class="annual-sum">${wonInKoreanUnits(r.total_krw,{spaced:true})}</td></tr>`).join('')}
           <tr class="annual-total"><th class="annual-name">월별 합계</th>${monthTotals.map(v=>`<th>${inManwon(v,4)}</th>`).join('')}<th class="annual-sum">${wonInKoreanUnits(visibleTotal,{spaced:true})}</th></tr>
@@ -1430,7 +1430,7 @@
     bindPayrollGraduationFilter();
     // Toggle: itemized rows (기본급 / 과제(실무책임) / 과제(실무참여) / 조정) under one researcher.
     $('annual-grid-body').onclick=e=>{
-      const button=e.target.closest('[data-annual-parts]');if(!button)return;
+      const button=e.target.closest('.person-summary')?.querySelector('[data-annual-parts]');if(!button)return;
       const id=button.dataset.annualParts;
       const opened=button.getAttribute('aria-expanded')==='true';
       document.querySelectorAll(`[data-parts-of="${id}"]`).forEach(x=>x.remove());
