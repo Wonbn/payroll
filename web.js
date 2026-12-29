@@ -10,7 +10,7 @@ let token=JSON.parse(sessionStorage.getItem('payroll_token')||'null');   // {val
 let file=null,revision='',saved=null,py=null,queue=Promise.resolve(),busy=0;
 
 const sha256=async text=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)))].map(b=>b.toString(16).padStart(2,'0')).join('');
-function forget(){token=null;sessionStorage.removeItem('payroll_token');}
+function forget(){initial=null;token=null;sessionStorage.removeItem('payroll_token');}
 
 async function drive(path,opts={}){
   const r=await nativeFetch(API+path,{cache:'no-store',...opts,headers:{Authorization:`Bearer ${token?.value}`,...opts.headers}});
@@ -30,8 +30,7 @@ function signIn(){
           if(r.error)throw new Error('구글 로그인이 완료되지 않았습니다.');
           if(!google.accounts.oauth2.hasGrantedAllScopes(r,SCOPE))throw new Error('구글 드라이브 권한을 허용해야 사용할 수 있습니다.');
           token={value:r.access_token,expires:Date.now()+Number(r.expires_in)*1000};
-          const {user}=await (await drive('/drive/v3/about?fields=user(emailAddress)')).json();
-          if(!ALLOWED_EMAILS_SHA256.includes(await sha256(user.emailAddress.toLowerCase())))throw new Error('접속이 허용되지 않은 구글 계정입니다. 등록된 계정으로 로그인해 주세요.');
+          await verifyAccount();
           sessionStorage.setItem('payroll_token',JSON.stringify(token));ok();
         }catch(err){forget();no(err);}
       },
@@ -99,6 +98,17 @@ const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:
 async function run(request){
   const url=new URL(request.url),body=new Uint8Array(await request.arrayBuffer()),writes=!['GET','HEAD'].includes(request.method);
   if(writes)try{await renewLogin();}catch(err){return json({detail:err.message},409);}
+  if(url.pathname==='/api/merge/apply'&&writes){
+    try{
+      const state=await (await drive(`/drive/v3/files/${file}?fields=headRevisionId,trashed`)).json();
+      if(state.trashed||state.headRevisionId!==revision)throw new Error('기준 파일이 바뀌었습니다. 새로고침 후 다시 비교하세요.');
+      const name='payroll_before_merge_'+Date.now()+'_'+crypto.randomUUID().replaceAll('-','')+'.zip';
+      const copy=await (await drive(`/drive/v3/files/${file}/copy?fields=id,name`,{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})})).json();
+      if(!copy.id||copy.name!==name)throw new Error('백업 파일 확인 실패');
+      request.headers.set('X-Merge-Backup',name);
+    }catch(err){return json({detail:'병합 전 Drive 백업을 완료하지 못해 중단했습니다. '+err.message},409);}
+  }
   const proxy=await py.globals.get('handle')(request.method,url.pathname,url.search.slice(1),[...request.headers],body);
   const [status,headers,data,changed]=proxy.toJs({create_proxies:false});proxy.destroy();
   if(changed&&writes){
@@ -132,6 +142,64 @@ async function download(url){
   a.download=utf?decodeURIComponent(utf[1]):plain?plain[1]:'payroll.xlsx';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
 }
 
+const INITIAL='https://fem-payroll-gate-wonbn.vercel.app/api/initial';
+let identity=null,verification=null,initial=null;
+async function verifyAccount(){
+  const {user}=await (await drive('/drive/v3/about?fields=user(emailAddress)')).json();
+  const hash=await sha256(user.emailAddress.trim().toLowerCase());
+  if(!ALLOWED_EMAILS_SHA256.includes(hash)||identity&&identity!==hash){
+    forget();throw new Error('처음 로그인한 허용 계정과 같은 계정을 선택해 주세요.');
+  }
+  identity=hash;
+}
+async function readInitial(){
+  if(initial)return initial;
+  await renewLogin();
+  await verifyAccount();
+  if(!window.google?.accounts?.id)throw new Error('Google 계정 확인을 불러오지 못했습니다. 새로고침해 주세요.');
+  if(verification)throw new Error('계정 확인이 진행 중입니다.');
+  return new Promise((resolve,reject)=>{
+    const d=document.createElement('dialog');
+    d.className='about-dialog';
+    d.innerHTML='<h3>기본 데이터 열기</h3><p>드라이브에 로그인한 계정과 같은 계정을 선택해 주세요. 등록된 두 계정만 기본 데이터를 받을 수 있습니다.</p><div id="identity-button"></div><p class="login-error" role="status"></p><button type="button">취소</button>';
+    document.body.append(d);d.showModal();
+    const msg=d.querySelector('.login-error');
+    verification=d;
+    function finish(){verification=null;d.close();d.remove();}
+    d.querySelector('button').onclick=d.oncancel=()=>{finish();reject(new Error('계정 확인을 취소했습니다. 저장된 데이터는 그대로입니다.'));};
+    try{
+      google.accounts.id.initialize({client_id:CLIENT_ID,auto_select:false,callback:async({credential})=>{
+        if(verification!==d)return;
+        try{
+          msg.textContent='계정을 확인하고 있습니다…';
+          const response=await nativeFetch(INITIAL,{method:'POST',cache:'no-store',credentials:'omit',headers:{'Content-Type':'application/json'},body:JSON.stringify({credential,account:identity})});
+          if(!response.ok)throw new Error(response.status===403?'드라이브와 같은 등록 계정을 선택해 주세요.':'기본 데이터를 받지 못했습니다. 계정을 다시 확인해 주세요.');
+          const {data,version}=await response.json();
+          const bytes=Uint8Array.from(atob(data),c=>c.charCodeAt(0));
+          const digest=[...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(b=>b.toString(16).padStart(2,'0')).join('');
+          if(digest!==version)throw new Error('기본 데이터 검증에 실패했습니다.');
+          if(verification!==d)return;
+          initial=bytes;finish();resolve(bytes);
+        }catch(e){msg.textContent=e.message;}
+      }});
+      google.accounts.id.renderButton(d.querySelector('#identity-button'),{type:'standard',size:'large',text:'continue_with',theme:'outline',width:270});
+    }catch(e){finish();reject(e);}
+  });
+}
+async function defaultFile(){
+  const data=await readInitial();
+  return new File([data],'FEM_기본데이터.zip',{type:'application/zip'});
+}
+async function startNew(bytes){
+  await bootPython(bytes);
+  await navigator.locks.request('payroll-save',async()=>{
+    if(await findData())throw new Error('이미 저장된 데이터가 있습니다. 새로고침 후 비교해 주세요.');
+    await createData(bytes);
+  });
+  await showProgram();
+}
+
+
 const step=text=>{$('gate-text').textContent=text;};
 
 async function bootPython(bytes){
@@ -149,7 +217,7 @@ async function bootPython(bytes){
 async function text(path){const r=await nativeFetch(path,{cache:'no-cache'});if(!r.ok)throw new Error(`프로그램 파일을 받지 못했습니다. (${path})`);return r.text();}
 
 async function showProgram(){
-  window.payrollWeb={download};window.fetch=localFetch;
+  window.payrollWeb={download,defaultFile};window.fetch=localFetch;
   document.addEventListener('click',e=>{const a=e.target.closest?.('a[href^="/api/"]');if(a&&!e.defaultPrevented){e.preventDefault();download(a.getAttribute('href'));}});
   addEventListener('beforeunload',e=>{if(busy)e.preventDefault();});
   const doc=new DOMParser().parseFromString((await text('app/static/index.html')).replaceAll('"/static/','"app/static/'),'text/html');
@@ -163,24 +231,38 @@ async function attempt(work,back){
   show('');$('gate-error').classList.add('hidden');
   try{await work();}
   catch(err){
-    console.error(err);step('등록된 구글 계정으로 로그인하세요.');show(token?back:'gate-login');
+    console.error(err);step('등록된 구글 계정으로 로그인하세요.');show(token&&back==='gate-setup'?back:'gate-login');
     $('gate-error').textContent=err instanceof TypeError?'연결하지 못했습니다. 인터넷 연결을 확인해 주세요.':err.message;$('gate-error').classList.remove('hidden');
   }
 }
 async function open(){
   step('구글 드라이브에서 데이터를 확인하고 있습니다…');
+  await verifyAccount();
   const found=await findData();
-  if(!found){step('처음 한 번만 데이터 파일(payroll_data.zip)을 선택해 주세요. 구글 드라이브에 저장됩니다.');show('gate-setup');return;}
+  if(!found){
+    step('첫 사용입니다. 기본 데이터를 내 드라이브에 복사해 자유롭게 수정할 수 있습니다.');
+    show('gate-setup');
+    if(window.google?.accounts?.id)$('gate-default').click();
+    return;
+  }
   const bytes=await readData(found);await bootPython(bytes);saved=bytes;await showProgram();
 }
 $('gate-login').onclick=()=>attempt(async()=>{step('구글 로그인 창을 확인해 주세요…');await signIn();await open();},'gate-login');
+$('gate-default').onclick=()=>attempt(async()=>{
+  const bytes=await readInitial();await startNew(bytes);
+},'gate-setup');
 $('gate-setup').onsubmit=e=>{
   e.preventDefault();const picked=$('gate-file').files[0];
+  if(!picked)return;
   attempt(async()=>{
     const bytes=new Uint8Array(await picked.arrayBuffer());
-    try{await bootPython(bytes);}catch(err){if(err.name!=='PythonError')throw err;console.error(err);throw new Error('인건비 데이터 파일이 아닙니다. payroll_data.zip을 선택해 주세요.');}
-    if(await findData())throw new Error('이미 저장된 데이터가 있습니다. 새로고침해 주세요.');
-    await createData(bytes);await showProgram();
+    try{await bootPython(bytes);}catch{throw new Error('PC에서 만든 데이터 백업 ZIP인지 확인하세요.');}
+    if(await findData())throw new Error('기존 파일을 보존했습니다. 새로고침 후 동기화를 사용하세요.');
+    await navigator.locks.request('payroll-save',async()=>{
+      if(await findData())throw new Error('다른 창에서 저장했습니다. 새로고침해 주세요.');
+      await createData(bytes);
+    });
+    await showProgram();
   },'gate-setup');
 };
 if(signedIn())attempt(open,'gate-login');

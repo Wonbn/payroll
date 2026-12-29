@@ -327,6 +327,11 @@
           `<span><span>${label}</span><b>${value}</b></span>`).join('')}</span>
       </button>`).join('')}
     </section>`;
+    if(window.payrollWeb?.defaultFile){
+      $('main').insertAdjacentHTML('beforeend',`<section class="panel" style="margin-top:18px"><div class="list-header"><h3>기본 데이터 동기화</h3><button id="dashboard-sync" class="primary">기본 데이터와 비교</button></div><p class="explain">내 드라이브의 자료를 기준으로 차이를 확인합니다. 선택한 항목만 백업 후 반영합니다.</p></section>`);
+      $('dashboard-sync').onclick=async()=>{S.tab='settings';await render();$('sync-default')?.click();};
+    }
+
     $('main').querySelectorAll('[data-dashboard-tab]').forEach(button=>
       button.onclick=()=>openTab(button.dataset.dashboardTab));
   }
@@ -625,6 +630,7 @@
         <label>참여인력 배정<select name="requires_assignment" aria-label="참여인력 배정 필요 여부"><option value="1" ${p.requires_assignment!==0?'selected':''}>필요</option><option value="0" ${p.requires_assignment===0?'selected':''}>불필요</option></select></label>
         <label>과제 시작일<input name="start_date" type="date" value="${esc(p.start_date)}"/></label>
         <label>과제 종료일<input name="end_date" type="date" value="${esc(p.end_date)}"/></label>
+        <label class="pool-option"><input type="checkbox" name="pooling" value="1" ${p.pooling?'checked':''}> 풀링제 적용</label>
         <label class="wide-field">비고 및 과제 설명<textarea name="note" maxlength="2000">${esc(p.note||'')}</textarea></label>
       </div><div class="actionbar project-edit-actions"><button class="primary" type="submit">변경사항 저장</button>
         <button type="button" class="danger" data-delete-project="${p.id}">영구 삭제</button></div></form>`;
@@ -640,6 +646,7 @@
         <label>상태<select name="status"><option value="PLANNED">계획</option><option value="ACTIVE">진행 중</option><option value="COMPLETED">완료</option></select></label>
         <label>참여인력 배정<select name="requires_assignment" aria-label="참여인력 배정 필요 여부"><option value="1" selected>필요</option><option value="0">불필요</option></select></label>
         <label>시작일<input type="date" name="start_date"/></label><label>종료일<input type="date" name="end_date"/></label>
+        <label class="pool-option"><input type="checkbox" name="pooling" value="1" checked> 풀링제 적용</label>
         <label class="wide-field">과제 비고<textarea name="note" maxlength="2000" placeholder="선택 입력"></textarea></label>
       </div><div class="actionbar"><button class="primary" type="submit">과제 등록 완료</button><button type="button" class="project-add-close">취소</button></div></form></div>`;
   }
@@ -805,7 +812,7 @@
       const period=p.start_date&&p.end_date
         ? `<time datetime="${esc(p.start_date)}">${esc(p.start_date.replaceAll('-','.'))}</time> ~ <time datetime="${esc(p.end_date)}">${esc(p.end_date.replaceAll('-','.'))}</time>`
         : '기간 미정';
-      const metadata=`${p.sponsor} · ${kindLabel(p.kind)}`;
+      const metadata=`${p.pooling?'풀링제 · ':''}${p.sponsor} · ${kindLabel(p.kind)}`;
       return `<article class="project-card" aria-labelledby="project-name-${p.id}">
         <div class="project-card-heading"><h4 id="project-name-${p.id}" title="${esc(p.name)}">${esc(p.name)}</h4>${p.deleted_at?kw('neutral','삭제됨'):projectStatusPill(p.displayStatus)}</div>
         <div class="project-card-meta"><div class="project-card-sponsor" title="${esc(metadata)}">${esc(metadata)}</div>
@@ -904,11 +911,21 @@
       }catch(e){notify(explainError(e),true);b.disabled=false;}
     };
     document.querySelectorAll('.project-add-close').forEach(b=>b.onclick=()=>{S.projectRegisterOpen=false;render();});
-    bindForm('new-project',async d=>{const r=await api('/api/projects',d);
+    for(const id of ['new-project','edit-project']){
+      const f=$(id);if(!f)continue;
+      const {kind,pooling}=f.elements;
+      const updatePool=reset=>{
+        pooling.disabled=kind.value!=='NATIONAL';
+        if(reset||pooling.disabled)pooling.checked=!pooling.disabled;
+        pooling.parentElement.hidden=pooling.disabled;
+      };
+      updatePool(false);kind.onchange=()=>updatePool(true);
+    }
+    bindForm('new-project',async (d,f)=>{d.pooling=Number(f.elements.pooling.checked);const r=await api('/api/projects',d);
       S.projectType='ALL';S.projectAgency='ALL';S.projectFilter='ALL';
       S.projectRegisterOpen=false;S.selectedProject=r.id;S.projectRowMode='edit';return '과제를 등록했습니다.';});
-    bindForm('edit-project',async d=>{
-      const supported=['sponsor','name','kind','start_date','end_date','status','note','requires_assignment'];
+    bindForm('edit-project',async (d,f)=>{d.pooling=Number(f.elements.pooling.checked);
+      const supported=['sponsor','name','kind','start_date','end_date','status','note','requires_assignment','pooling'];
       const payload=Object.fromEntries(supported.filter(key=>Object.hasOwn(d,key)).map(key=>[key,d[key]]));
       if(!payload.name||!payload.sponsor)throw Error('과제명과 수행기관을 확인해 주세요.');
       payload.requires_assignment=Number(payload.requires_assignment);
@@ -1250,19 +1267,20 @@
   // Graduation month is inclusive. A person becomes date-graduated in the
   // following month in Korea; this is a display/export filter only.
   function visibleInPayroll(person,currentMonth,hideGraduated=S.payrollHideGraduated){
+    if(person.has_payroll_activity||person.refund_completed_krw)return true;
     const graduation=String(person.graduation_month_current||person.graduation_month||'').slice(0,7);
-    if(graduation && graduation<currentMonth)return false;
+    if(hideGraduated && graduation && graduation<currentMonth)return false;
     if(hideGraduated && person.is_graduated_now)return false;
     return true;
   }
   function payrollGraduationFilter(){
-    return `<label class="payroll-graduate-filter" title="졸업예정월이 지난 인원은 자동 숨김; 직접 졸업 처리된 인원은 이 항목으로 선택">
+    return `<label class="payroll-graduate-filter" title="조회 기간에 결정인건비, 지급 편성액 또는 완료된 환수액이 있는 졸업자는 항상 표시합니다.">
       <input id="payroll-hide-graduates" type="checkbox" ${S.payrollHideGraduated?'checked':''}/>
-      <span>졸업 처리 인원 숨기기</span></label>`;
+      <span>졸업 처리 인원 숨기기 (금액이 있는 인원은 표시)</span></label>`;
   }
   function bindPayrollGraduationFilter(){
     const control=$('payroll-hide-graduates');
-    if(control)control.onchange=e=>{S.payrollHideGraduated=e.target.checked;render();};
+    if(control)control.onchange=e=>{S.payrollHideGraduated=e.target.checked;S.gradEditMonth=null;render();};
   }
   // Yearly salary matrix retains source history, even if current graduates are hidden from the view.
   const yyyyOptions=(chosen)=>Array.from({length:31},(_,i)=>2027+i).map(y=>`<option value="${y}" ${y===Number(chosen)?'selected':''}>${y}년</option>`).join('');
@@ -1332,11 +1350,11 @@
     };
     if($('annual-year'))$('annual-year').onchange=e=>{S.annualYear=Number(e.target.value);render();};
     if($('export-annual'))$('export-annual').onclick=()=>{
-      openFile(S.payrollView==='annual-detail'?`/api/annual-salary/summary/export?year=${S.annualYear}`:`/api/exports/annual-salary/${S.annualYear}?hide_expired=true&hide_manual_graduated=${S.payrollHideGraduated}`);
+      openFile(S.payrollView==='annual-detail'?`/api/annual-salary/summary/export?year=${S.annualYear}&hide_graduated=${S.payrollHideGraduated}`:`/api/exports/annual-salary/${S.annualYear}?hide_expired=${S.payrollHideGraduated}&hide_manual_graduated=${S.payrollHideGraduated}`);
     };
     if($('payroll-export-month'))$('payroll-export-month').onclick=e=>{
       e.preventDefault();
-      openFile(`/api/payroll/${S.month}/export?hide_expired=true&hide_manual_graduated=${S.payrollHideGraduated}`);
+      openFile(`/api/payroll/${S.month}/export?hide_expired=${S.payrollHideGraduated}&hide_manual_graduated=${S.payrollHideGraduated}`);
     };
   }
 
@@ -1349,7 +1367,7 @@
     if(S.payrollView==='month')return payrollMonthly();
     if(S.payrollView==='annual-detail')return payrollAnnualDetail();
     const [data,researchers]=await Promise.all([
-      api(`/api/annual-salary?year=${S.annualYear}`),api('/api/researchers')
+      api(`/api/annual-salary?year=${S.annualYear}`),api('/api/researchers?graduation_view=ALL')
     ]);
     const {rows,total:visibleTotal}=annualSalaryOverview(data);
     rows.sort((a,b)=>a.researcher_id-b.researcher_id);
@@ -1436,6 +1454,7 @@
     const rank=new Map(people.map((p,i)=>[p.id,i]));
     const names=(data.people||[]).filter(p=>p.refund_completed_krw||visibleInPayroll(p,data.current_month))
       .sort((a,b)=>(rank.get(a.researcher_id)??99999)-(rank.get(b.researcher_id)??99999));
+    const total=key=>names.reduce((sum,p)=>sum+(p[key]||0),0);
     $('main').innerHTML=payrollIndex()+`<section class="panel"><div class="list-header"><h3>${S.annualYear}년 연간 상세 결정인건비 · 지급편성</h3></div>
       <div class="payroll-display-toolbar"><div class="payroll-table-controls">${payrollGraduationFilter()}</div>
         <div class="annual-unit-note">— 자료 없음 · 지급편성에 완료된 환수액 차감 반영</div></div>
@@ -1451,7 +1470,12 @@
           <td class="right payroll-refund">${money(p.refund_completed_krw||null)}</td>
           <td class="right payroll-difference">${renderMoney(p.difference_krw)}</td>
         </tr>`).join('')||'<tr><td colspan="5" class="empty">조회할 인원이 없습니다.</td></tr>'}
-      </tbody></table></div></section>`;
+      </tbody><tfoot><tr><th scope="row">전체 합계</th>
+        <td class="right payroll-decision">${money(total('salary_total_krw'))}</td>
+        <td class="right payroll-plan">${money(total('plan_total_krw'))}</td>
+        <td class="right payroll-refund">${money(total('refund_completed_krw'))}</td>
+        <td class="right payroll-difference">${renderMoney(total('plan_total_krw')-total('salary_total_krw'))}</td>
+      </tr></tfoot></table></div></section>`;
     const tbody=$('annual-detail-people');
     let openRow=null;
     tbody.onclick=e=>{
@@ -1613,13 +1637,13 @@
 
   const ALLOCATION_TABS=[
     ['person','연구원별 지급 편성'],['project','과제별 지급 편성'],
-    ['semester','BK · 기관계정 편성'],['stipend','스타이펜드 편성'],['refunds','인건비 환수']
+    ['semester','BK · 기관계정 편성'],['support','지원 대상 · 신청자료'],['stipend','스타이펜드 편성'],['refunds','인건비 환수']
   ];
   function allocationModeTabs(){
     return `<div class="allocation-mode-tabs" role="group" aria-label="인건비 설정 화면">
       ${ALLOCATION_TABS.map(([mode,label])=>`<button type="button" id="allocation-mode-${mode}"
         class="${S.allocationMode===mode?'active':''}" aria-pressed="${S.allocationMode===mode}">${label}</button>`).join('')}
-      <button type="button" id="allocation-export-all" class="allocation-export-all">${S.allocationYear}년 랩원 전체 지급편성 Excel</button>
+      <button ${S.allocationMode==="support"?"hidden":""} type="button" id="allocation-export-all" class="allocation-export-all">${S.allocationYear}년 랩원 전체 지급편성 Excel</button>
     </div>`;
   }
   let allocationSwitchPending=false;
@@ -1718,11 +1742,32 @@
     if(S.allocationMode==='refunds')return refundAllocationPage();
     if(S.allocationMode==='project')return projectAllocationPage();
     if(S.allocationMode==='semester')return semesterAllocationPage();
+    if(S.allocationMode==='support')return supportPage();
     if(S.allocationMode==='stipend')return stipendAllocationPage();
-    const persons=await api('/api/researchers?sort=registered&graduation_view='+(S.allocationShowGraduates?'ALL':'ACTIVE'));
-    if(!S.allocationResearcher || !persons.some(p=>p.id===S.allocationResearcher))S.allocationResearcher=persons[0]?.id||null;
-    if(!S.allocationResearcher){$('main').innerHTML=allocationModeTabs()+`<section class="panel"><div class="empty">표시할 재학생이 없습니다. 졸업 인원의 과거 기록을 확인하려면 아래 옵션을 켜세요.</div><label class="graduate-choice"><input id="allocation-show-graduates-empty" type="checkbox" ${S.allocationShowGraduates?'checked':''}/> 졸업 인원 표시</label></section>`;$('allocation-show-graduates-empty').onchange=e=>{S.allocationShowGraduates=e.target.checked;render();};bindAllocationModeTabs();return;}
+    const year=S.allocationYear,showAll=S.allocationShowGraduates;
+    const [all,annual]=await Promise.all([
+      api('/api/researchers?sort=registered&graduation_view=ALL'),
+      showAll?null:api(`/api/annual-salary?year=${year}`)
+    ]);
+    if(year!==S.allocationYear||showAll!==S.allocationShowGraduates||S.allocationMode!=='person'||S.tab!=='allocation')return;
+    const funded=new Set(annual?.people.filter(p=>p.has_payroll_activity).map(p=>p.researcher_id));
+    const persons=all.filter(p=>showAll||!p.is_graduated||funded.has(p.id));
+    if(!persons.some(p=>p.id===S.allocationResearcher)){
+      S.allocationResearcher=persons[0]?.id||null;
+      S.rangeStart=S.rangeEnd=S.rangeAnchor=null;
+    }
+    if(!S.allocationResearcher){
+      $('main').innerHTML=allocationModeTabs()+`<section class="panel">
+        <div class="inline"><select id="allocation-year" aria-label="조회 연도">${yyyyOptions(year)}</select>
+        <label class="graduate-choice"><input id="allocation-show-graduates-empty" type="checkbox" ${showAll?'checked':''}/> 졸업 인원 표시</label></div>
+        <div class="empty">선택한 연도에 표시할 연구원이 없습니다.</div></section>`;
+      $('allocation-year').onchange=e=>{S.allocationYear=+e.target.value;render();};
+      $('allocation-show-graduates-empty').onchange=e=>{S.allocationShowGraduates=e.target.checked;render();};
+      bindAllocationModeTabs();return;
+    }
+    const selectedId=S.allocationResearcher;
     const data=await api(`/api/allocations/annual?year=${S.allocationYear}&researcher_id=${S.allocationResearcher}`);
+    if(year!==S.allocationYear||showAll!==S.allocationShowGraduates||selectedId!==S.allocationResearcher||S.allocationMode!=='person'||S.tab!=='allocation')return;
     const choices=projectChoices(data.sources,S.allocationYear);
     if(!choices.some(x=>x.id===S.allocationSource))S.allocationSource=choices[0]?.id||null;
     const currentSource=data.sources.find(x=>x.id===S.allocationSource);
@@ -1787,7 +1832,7 @@
       <div class="list-header"><h3>연구원별 인건비 지급 편성</h3><div class="inline">
         <label class="allocation-select-unlabeled"><span class="visually-hidden">연도</span><select id="allocation-year" aria-label="조회 연도">${yyyyOptions(S.allocationYear)}</select></label>
         <label class="allocation-select-unlabeled"><span class="visually-hidden">연구원</span><select id="allocation-person" aria-label="연구원 선택">${persons.map(p=>`<option value="${p.id}" ${p.id===S.allocationResearcher?'selected':''}>${esc(p.name)} · ${esc(trackLabel(p.current_internal_track)||p.current_academic_label)}${p.is_graduated?' · 졸업':''}</option>`).join('')}</select></label>
-        <label class="graduate-choice"><input id="allocation-show-graduates" type="checkbox" ${S.allocationShowGraduates?'checked':''}/> 졸업 인원 표시</label>
+        <label class="graduate-choice" title="해당 연도에 결정인건비 또는 지급 편성액이 있는 졸업자는 항상 표시됩니다."><input id="allocation-show-graduates" type="checkbox" ${S.allocationShowGraduates?'checked':''}/> 졸업 인원 표시</label>
       </div></div>
       <div class="allocation-overview">
         <div class="allocation-balance-primary ${hasBalance?balanceSignClass(currentBalance):''}">
@@ -1900,11 +1945,11 @@
     const adjustments=person.adjustments||[];
     return `<tr class="payroll-adjust-expansion"><td colspan="10"><div class="payroll-adjust-detail">
       <div class="space-between"><h4>${esc(person.name)} · 별도 조정</h4><span class="mini">${esc(S.month)} · 조정 합계 ${money(person.adjustment_krw)} · 최종 결정인건비 ${money(person.salary_krw)}</span></div>
-      ${person.graduation_zero_window?`<div class="callout">졸업 직전월 또는 졸업월에는 사유를 기재한 양수의 졸업 예외 지급만 가능합니다.</div>`:''}
+      ${person.graduation_zero_window?`<div class="callout">기본 결정액은 0원입니다. 결정액을 추가하려면 금액과 사유를 입력하세요. 지급 편성만 할 때는 아래 재원별 지급 편성을 이용하세요.</div>`:''}
       ${canEdit()?`<form id="pay-adjust" class="payroll-adjust-form"><div class="formgrid three">
-        <label>조정 구분<select name="category">${person.graduation_zero_window?'<option value="GRADUATION_EXCEPTION">졸업월 예외 지급</option>':
+        <label>조정 구분<select name="category">${person.graduation_zero_window?'<option value="GRADUATION_EXCEPTION">졸업 예외 결정액</option>':
           '<option value="OTHER">기타 조정</option><option value="BONUS">과제 인센티브</option><option value="ASSISTANT">실험조교</option>'}</select></label>
-        <label>조정 금액 (원) · + / −<input name="amount_krw" type="number" step="1" required placeholder="예: 500000 또는 -300000"/></label>
+        <label>${person.graduation_zero_window?'추가 결정액 (원)':'조정 금액 (원) · + / −'}<input name="amount_krw" type="number" step="1" ${person.graduation_zero_window?'min="1"':''} required placeholder="예: 500000"/></label>
         <label>조정 사유<input name="reason" maxlength="500" required placeholder="조정 근거를 입력하세요."/></label></div>
         <div class="actionbar"><button type="submit" class="primary">조정 내역 추가 · 결정인건비 반영</button></div></form>`:''}
       <h4 style="margin-top:19px">등록된 조정 내역</h4>
@@ -1912,12 +1957,12 @@
         <td>${esc(a.category==='GRADUATION_EXCEPTION'?'졸업 예외':a.category==='ASSISTANT'?'실험조교':a.category==='BONUS'?'인센티브':'기타')}</td>
         <td class="right ${a.amount_krw<0?'numneg':'numpos'}">${a.amount_krw>0?'+':''}${money(a.amount_krw)}</td>
         <td>${esc(a.reason)}</td><td>${canEdit()&&month.version?.status==='DRAFT'&&a.id?`<button class="danger" type="button" data-remove-adjust="${a.id}">삭제</button>`:'—'}</td></tr>`):'<div class="empty">등록된 별도 조정 내역이 없습니다.</div>'}
-      <details class="payroll-inline-sources"><summary>재원별 지급 편성 상세 보기</summary>
+      <details class="payroll-inline-sources" ${person.graduation_zero_window?"open":""}><summary>재원별 지급 편성 상세 보기</summary>
         ${grid(['재원 종류','재원명','프로그램 계획액','iRIMS 예정액','iRIMS 지급기록'],sources,source=>{
           const x=(person.plan_cells||[]).find(v=>v.source_id===source.id);
           return `<tr><td>${esc(kindLabel(source.kind))}</td><td>${esc(source.name)}</td><td class="right">${money(x?.planned_krw)}</td><td class="right">${money(x?.registered_krw)}</td><td class="right">${money(x?.irim_paid_krw)}</td></tr>`;
         })}
-        ${canEdit()?`<form id="pay-plan" class="payroll-source-plan"><div class="formgrid two"><label>재원<select name="source_id">${options(projectChoices(sources,Number(String(S.month).slice(0,4))),'id','name','재원 선택')}</select></label>
+        ${canEdit()?`<form id="pay-plan" class="payroll-source-plan"><div class="formgrid two"><label>재원<select name="source_id">${options(projectChoices(sources,Number(String(S.month).slice(0,4))).filter(x=>!x.project_id||(x.start_date?.slice(0,7)<=S.month && x.end_date?.slice(0,7)>=S.month)),'id','name','재원 선택')}</select></label>
           <label>계획금액 (원 · 공란은 입력 삭제)<input name="amount_krw" type="number" min="0" step="1" placeholder="예: 800000"/></label></div>
           <button type="submit">지급 편성 계획 수정</button></form>`:''}
       </details></div></td></tr>`;
@@ -1925,18 +1970,30 @@
 
   async function payrollMonthly(){const [month,sources]=await Promise.all([api(`/api/payroll/${S.month}`),api('/api/sources')]);
     const people=(month.people||[]).filter(r=>r.refund_completed_krw||visibleInPayroll(r,month.current_month)).sort((a,b)=>a.researcher_id-b.researcher_id);
+    const candidates=month.graduate_candidates||[];
+    const pending=S.gradEditMonth===S.month&&S.payrollAdjustOpen&&candidates.find(p=>p.researcher_id===S.selectedResearcher);
+    if(pending&&!people.some(p=>p.researcher_id===pending.researcher_id&&!p.refund_only)){
+      const old=people.find(p=>p.researcher_id===pending.researcher_id);
+      const row={...pending,post_graduation:true,graduation_zero_window:true,base_krw:0,salary_krw:0,
+        adjustment_krw:0,net_plan_total_krw:old?.net_plan_total_krw||0,net_difference_krw:old?.net_plan_total_krw||0,
+        refund_only:false,preview:true};
+      if(old)Object.assign(old,row);else people.push(row);
+    }
     const selected=people.find(r=>!r.refund_only&&r.researcher_id===S.selectedResearcher)||people.find(r=>!r.refund_only);
     const sourceKind=sources.reduce((m,s)=>(m[s.id]=s,m),{});
     const staleGraduation=people.filter(r=>r.finalized_needs_recheck);
     $('main').innerHTML=
     (staleGraduation.length?`<div class="banner warning"><b>졸업예정월 변경 후 재검토가 필요한 과거 확정자료 ${staleGraduation.length}건</b><p>과거 확정본은 변경하지 않습니다. 최신 계산 결과를 확인하고 새 수정본으로 기록하세요.</p></div>`:'')+
-    `<section class="panel"><div class="inline">${monthInput()}</div></section>
-    <div class="kpi-grid"><div class="kpi"><div class="k-label">총 결정인건비</div><strong>${money(people.reduce((s,r)=>s+(r.salary_krw||0),0))}</strong><em>${people.length}명 계산</em></div>
+    `<section class="panel"><div class="inline">${monthInput()}
+    ${canEdit()&&candidates.length?`<label>졸업 후 예외 입력<select id="graduate-payroll">
+    <option value="">졸업 연구원 선택</option>${candidates.map(p=>`<option value="${p.researcher_id}">${esc(p.name)} · ${esc(p.graduation_month||'졸업')}</option>`).join('')}</select></label>
+    <span class="muted small">선택한 달에만 결정액과 지급 편성을 각각 입력할 수 있습니다.</span>`:''}</div></section>
+    <div class="kpi-grid"><div class="kpi"><div class="k-label">총 결정인건비</div><strong>${money(people.reduce((s,r)=>s+(r.salary_krw||0),0))}</strong><em>${people.filter(p=>!p.preview).length}명 계산</em></div>
     <div class="kpi"><div class="k-label">순 지급합계</div><strong>${money(people.reduce((s,r)=>s+r.net_plan_total_krw,0))}</strong><em>환수 완료 ${money(people.reduce((s,r)=>s+r.refund_completed_krw,0))} 차감</em></div>
-    <div class="kpi"><div class="k-label">결정액 불일치</div><strong>${people.filter(r=>(r.has_plan||r.refund_completed_krw)&&r.net_difference_krw!=null&&r.net_difference_krw!==0).length}명</strong><em>차이 사유 기록</em></div>
+    <div class="kpi"><div class="k-label">차액 사유 필요</div><strong>${people.filter(r=>(r.has_plan||r.refund_completed_krw)&&!(r.graduation_zero_window&&r.salary_krw===0)&&r.net_difference_krw!=null&&r.net_difference_krw!==0).length}명</strong><em>차이 사유 기록</em></div>
     <div class="kpi"><div class="k-label">국가과제 참여율 초과</div><strong>${people.filter(r=>r.national_percent>100).length}명</strong><em>100% 초과 주의</em></div></div>
     <section class="panel" style="margin-top:20px"><h3>월별 인건비 통합표</h3><div class="payroll-display-toolbar"><div class="payroll-table-controls">${payrollGraduationFilter()}</div><div class="annual-unit-note">— 자료 없음 · 완료된 환수액을 순 지급합계에 차감</div></div>${grid(['연구원','트랙','기본급','책임·참여','별도 조정','최종 결정액','순 지급합계','환수 완료','차액','상세'],people,r=>
-      `<tr><td><b>${esc(r.name)}</b></td><td>${esc(trackLabel(r.track)||'—')}${r.graduation_zero_window?`<div style="margin-top:4px">${kw('pending','졸업 2개월 · 기본 0원')}</div>`:''}</td><td class="right">${money(r.base_krw)}</td><td class="right">${money(r.refund_only?null:(r.lead_bonus_krw||0)+(r.participant_bonus_krw||0))}</td><td class="right">${money(r.adjustment_krw)}</td>
+      `<tr><td><b>${esc(r.name)}</b></td><td>${esc(trackLabel(r.track)||'—')}${r.graduation_zero_window?`<div style="margin-top:4px">${kw('pending',r.post_graduation?'졸업 후 예외':'졸업 직전·당월 0원')}</div>`:''}</td><td class="right">${money(r.base_krw)}</td><td class="right">${money(r.refund_only?null:(r.lead_bonus_krw||0)+(r.participant_bonus_krw||0))}</td><td class="right">${money(r.adjustment_krw)}</td>
       <td class="right"><strong>${money(r.salary_krw)}</strong></td><td class="right"><strong>${money(r.net_plan_total_krw)}</strong></td>
       <td class="right">${money(r.refund_completed_krw||null)}</td><td class="right">${renderMoney(r.net_difference_krw)}</td>
       <td>${r.refund_only?'—':`<button type="button" data-pay-person="${r.researcher_id}" aria-expanded="${S.payrollAdjustOpen&&selected?.researcher_id===r.researcher_id}">별도 조정</button>`}</td></tr>
@@ -1949,6 +2006,13 @@
     bindPayrollIndex();
     wireMonth();
     bindPayrollGraduationFilter();
+    if($('graduate-payroll'))$('graduate-payroll').onchange=async e=>{
+      if(!e.target.value)return;
+      S.selectedResearcher=Number(e.target.value);S.gradEditMonth=S.month;
+      S.payrollAdjustOpen=true;
+      await render();
+      document.querySelector('.payroll-adjust-expansion')?.scrollIntoView({block:'center'});
+    };
     document.querySelectorAll('[data-pay-person]').forEach(b=>b.onclick=()=>{
       const rid=Number(b.dataset.payPerson);
       S.payrollAdjustOpen=(S.selectedResearcher!==rid)||!S.payrollAdjustOpen;
@@ -1968,25 +2032,178 @@
 
   // Stipend: one funding source edited as a researcher x month grid. Only
   // changed cells are sent; the server stores them as ordinary allocations.
+  function annualSupport(data,options){
+    const year=data.year,editable=canEdit();
+    const months=Array.from({length:12},(_,i)=>i+1);
+    const gap=m=>m.suggested==null?null:Math.max(0,m.suggested-(m.amount_krw||0));
+    const sum=list=>list.reduce((a,b)=>a+(b||0),0);
+    const totals=months.map(n=>sum(data.people.map(p=>gap(p.months[n-1]))));
+    const rows=data.people.map(p=>{
+      const cells=p.months.map((m,i)=>{
+        const v=gap(m);
+        const title=[p.name,m.month,m.stage,m.reason||('기준 '+money(m.target)+' · 기존 재원 '+money(m.base)+' · 스타이펜드 '+money(m.amount_krw||0)),m.locked?'변경 잠금':''].join(' ');
+        return `<td class="${v?(m.locked?'aid-locked':'aid-positive'):'aid-muted'}" title="${esc(title)}">${money(v)}${v&&m.locked?'*':''}</td>`;
+      }).join('');
+      return `<tr><th scope="row" class="annual-name"><label>${editable?`<input type="checkbox" checked data-gap-person="${p.id}">`:''}${esc(p.name)}</label></th>${cells}<td class="annual-sum">${money(sum(p.months.map(gap)))}</td></tr>`;
+    }).join('');
+    return `<section class="panel gap-year">
+      <div class="list-header"><h3>연간 스타이펜드 부족분</h3><div class="actionbar">
+      <select aria-label="대상 연도" id="gap-year">${yyyyOptions(year)}</select><button id="gap-detail">월별 상세</button></div></div>
+      <div class="gap-tools">
+        <label>반영 기간 <select aria-label="반영 시작월" id="gap-from">${options(S.gapFrom||1)}</select></label>
+        <span>~</span><select aria-label="반영 종료월" id="gap-to">${options(S.gapTo||12)}</select>
+        <span id="gap-count" aria-live="polite"></span>
+        ${editable?'<button class="primary" id="gap-save" disabled>부족분 일괄 반영</button>':''}
+      </div>
+      <p class="explain">박사 1,100,000원 · 석사 800,000원 기준에서 과제, BK, 기관계정과 이미 편성한 스타이펜드를 뺀 부족분입니다. 월 제목을 누르면 계산 내역을 볼 수 있습니다.</p>
+      <div class="gap-note">단위 원 · 0원 충족 · — 대상 외 또는 보류 · * 변경 잠금 · 총합은 연간 기준</div>
+      <div class="table-wrap annual-grid"><table><thead><tr><th class="annual-name"><label>${editable?'<input type="checkbox" id="gap-all" aria-label="전체 연구원 선택" checked>':''}연구원</label></th>
+      ${months.map(n=>`<th><button data-gap-month="${n}">${n}월</button></th>`).join('')}<th class="annual-sum">총합</th></tr></thead>
+      <tbody>${rows||'<tr><td colspan="14">해당 연도에 조회할 인원이 없습니다.</td></tr>'}
+      <tr class="annual-total"><th class="annual-name">월별 합계</th>${totals.map(v=>`<th>${money(v)}</th>`).join('')}<th class="annual-sum">${money(sum(totals))}</th></tr></tbody></table></div>
+      </section>`;
+  }
+
+  function bindAnnualSupport(data){
+    const showMonth=n=>{S.supportMonth=n;S.supportDetail=true;render();};
+    $('gap-detail').onclick=()=>showMonth(S.supportMonth||1);
+    $('gap-year').onchange=e=>{S.allocationYear=+e.target.value;render();};
+    document.querySelectorAll('[data-gap-month]').forEach(b=>b.onclick=()=>showMonth(+b.dataset.gapMonth));
+    const picks=[...document.querySelectorAll('[data-gap-person]')],all=$('gap-all'),save=$('gap-save');
+    if(S.gapSelection?.year===data.year){
+      for(const x of picks)x.checked=S.gapSelection.ids.includes(x.dataset.gapPerson);
+    }
+    function refresh(){
+      const start=S.gapFrom=+$('gap-from').value,end=S.gapTo=+$('gap-to').value;
+      const table=document.querySelector('.gap-year table');
+      for(const row of table.rows)for(const c of row.cells)c.classList.toggle('gap-range',c.cellIndex>=start&&c.cellIndex<=end);
+      const selected=picks.filter(x=>x.checked);
+      if(all)S.gapSelection={year:data.year,ids:selected.map(x=>x.dataset.gapPerson)};
+      if(all){all.checked=selected.length===picks.length;all.indeterminate=selected.length>0&&!all.checked;}
+      const changes=[],lines=[];
+      let total=0,empty=0;
+      for(const [i,p] of data.people.entries()){
+        if(picks[i]&&!picks[i].checked)continue;
+        let amount=0;
+        for(let month=start;month<=end;month++){
+          const m=p.months[month-1],delta=m.suggested-(m.amount_krw||0);
+          if(m.locked||!m.editable||delta<=0)continue;
+          if(!m.base)empty++;
+          amount+=delta;
+          changes.push({researcher_id:p.id,month,amount_krw:m.suggested});
+        }
+        if(amount){total+=amount;lines.push(p.name+'  +'+money(amount));}
+      }
+      $('gap-count').textContent=start>end?'종료월을 시작월 이후로 선택하세요.':`${lines.length}명 · ${changes.length}건 · 추가 ${money(total)}`;
+      if(!save)return;
+      save.disabled=!changes.length;
+      save.onclick=async()=>{
+        if(!confirm([`${data.year}년 ${start}~${end}월 · ${changes.length}건에 ${money(total)}을 추가할까요?`,...lines,
+          empty?`과제·BK·기관계정 편성액이 0원인 ${empty}건도 포함됩니다.`:''].join('\n')))return;
+        save.disabled=true;
+        try{
+          await api('/api/stipend-allocations',{year:data.year,changes,apply_gap:true,expected_revisions:data.revisions});
+          notify(`${changes.length}건에 ${money(total)}을 추가했습니다.`);await render();
+        }catch(e){notify(explainError(e),true);refresh();}
+      };
+    }
+    if(all)all.onchange=()=>{picks.forEach(x=>x.checked=all.checked);refresh();};
+    for(const el of [...picks,$('gap-from'),$('gap-to')])el.onchange=refresh;
+    refresh();
+  }
+
+  async function supportPage(){
+    const year=S.allocationYear, data=await api('/api/stipend-allocations?year='+year);
+    data.people=data.people.filter(p=>!p.manual_only);
+    const mo=S.supportMonth??=Number(S.month.slice(-2));
+    const options=n=>Array.from({length:12},(_,i)=>`<option value="${i+1}" ${n===i+1?'selected':''}>${i+1}월</option>`).join('');
+    const people=data.people.map(p=>({...p,...p.months[mo-1]})).filter(p=>p.editable||p.amount_krw||p.institution);
+    const change=p=>(p.suggested??0)-(p.amount_krw||0);
+    const selectable=p=>canEdit()&&!p.locked&&p.suggested!=null&&change(p)!==0;
+    const rows=people.map(p=>{
+      const diff=change(p);
+      const state=p.reason||(p.suggested>0?'대상':p.base===p.target?'기준 충족':'기준 초과');
+      return `<tr><th scope="row">${esc(p.name)}</th><td>${p.stage}</td>
+        <td>${money(p.base-p.bk-p.institution)}</td><td>${money(p.bk)}</td>
+        <td class="${p.institution?'funded':''}">${p.institution?'대상 · '+money(p.institution):'비대상'}</td>
+        <td><b>${money(p.base)}</b></td><td>${money(p.target)}</td>
+        <td class="${p.suggested?'funded':''}">${state}</td>
+        <td>${money(p.amount_krw||0)}</td><td class="gap-value">${money(p.suggested)}</td>
+        <td>${p.locked?'변경 잠금':selectable(p)?`<label><input type="checkbox" class="gap-pick" value="${p.id}" aria-label="${esc(p.name)} 반영"> ${diff>0?'+':''}${money(diff)}</label>`:diff===0&&p.suggested!=null?'일치':'—'}</td></tr>`;
+    }).join('');
+    $('main').innerHTML=allocationModeTabs()+(S.supportDetail?`<section class="panel aid">
+      <div class="list-header"><h3>기관계정 · 스타이펜드 대상 확인</h3>
+      <div class="actionbar"><button id="gap-back">연간 부족분</button><select aria-label="조회 연도" id="aid-year">${yyyyOptions(year)}</select>
+      <select aria-label="조회 월" id="aid-month">${options(mo)}</select></div></div>
+      <div class="aid-summary"><span>기관계정 편성 <b>${people.filter(p=>p.institution).length}명</b></span>
+      <span>스타이펜드 대상 <b>${people.filter(p=>p.suggested).length}명</b></span>
+      <span>권장 편성 합계 <b>${money(people.reduce((s,p)=>s+(p.suggested||0),0))}</b></span></div>
+      <p class="explain">기관계정은 편성액이 있는 사람만 대상으로 표시합니다. 과제·BK·기관계정의 환수 전 편성 합계에서 박사 1,100,000원, 석사 800,000원까지 부족한 금액이 스타이펜드 권장액입니다. 인턴은 제외합니다.</p>
+      <div class="table-wrap"><table><thead><tr><th rowspan="2">연구원</th><th rowspan="2">학위</th><th colspan="4">기존 지급 편성</th><th colspan="5">스타이펜드</th></tr>
+      <tr><th>전체 과제</th><th>BK</th><th>기관계정</th><th>합계</th><th>기준액</th><th>판정</th><th>현재</th><th>권장액</th><th>변경액</th></tr></thead>
+      <tbody>${rows||'<tr><td colspan="11">조회할 인원이 없습니다.</td></tr>'}</tbody></table></div>
+      ${canEdit()?`<div class="actionbar"><button id="aid-all">부족분만 선택</button><button id="aid-none">선택 해제</button>
+      <button id="aid-apply" class="primary" disabled>선택한 인원 반영</button></div>`:''}
+      <p class="muted small">선택한 월의 스타이펜드를 권장액으로 변경합니다. 기존 금액을 줄이려면 해당 행을 직접 선택하세요. 미편성 월은 재원 합계가 0원이므로 과제와 BK 편성을 먼저 확인하세요.</p>
+      </section>`:annualSupport(data,options))+`
+      <section class="panel aid"><div class="list-header"><h3>담당자용 신청자료 · ${year}년</h3>
+      <div class="actionbar"><select id="aid-start" aria-label="추출 시작월">${options(mo)}</select> ~
+      <select id="aid-end" aria-label="추출 종료월">${options(mo)}</select><button class="primary" id="aid-export">신청자료 Excel 다운로드</button></div></div>
+      <p class="explain">풀링제 · 기관계정 · 스타이펜드 3개 시트에 저장한 편성액만 포함합니다. 풀링제는 체크한 국가과제만 과제별로 표시합니다. 미반영 권장액은 포함되지 않습니다.</p></section>`;
+    bindAllocationModeTabs();
+    if(S.supportDetail){
+    $('gap-back').onclick=()=>{S.supportDetail=false;render();};
+    $('aid-year').onchange=e=>{S.allocationYear=+e.target.value;render();};
+    $('aid-month').onchange=e=>{S.supportMonth=+e.target.value;render();};
+    }
+    $('aid-export').onclick=()=>{
+      const a=+$('aid-start').value,b=+$('aid-end').value;
+      if(a>b)return notify('시작월과 종료월을 확인하세요.',true);
+      openFile(`/api/exports/applications/${year}?start=${a}&end=${b}`);
+    };
+    if(!S.supportDetail)return bindAnnualSupport(data);
+    if(!canEdit())return;
+    const picks=[...document.querySelectorAll('.gap-pick')],apply=$('aid-apply');
+    const person=x=>people.find(p=>p.id===+x.value);
+    const selected=()=>picks.filter(x=>x.checked).map(person);
+    const refresh=()=>{const n=selected().length;apply.disabled=!n;apply.textContent=n?`${mo}월 · ${n}명 반영`:'선택한 인원 반영';};
+    picks.forEach(x=>x.onchange=refresh);
+    $('aid-all').onclick=()=>{picks.forEach(x=>x.checked=change(person(x))>0);refresh();};
+    $('aid-none').onclick=()=>{picks.forEach(x=>x.checked=false);refresh();};
+    apply.onclick=async()=>{
+      const list=selected();
+      if(!list.length||!confirm(`${year}년 ${mo}월 스타이펜드를 변경할까요?\n`+list.map(p=>`${p.name}  ${money(p.amount_krw||0)} → ${money(p.suggested)}`).join('\n')))return;
+      apply.disabled=true;
+      try{
+        await api('/api/stipend-allocations',{year,apply_gap:true,expected_revisions:data.revisions,
+          changes:list.map(p=>({researcher_id:p.id,month:mo,amount_krw:p.suggested}))});
+        notify('스타이펜드 편성에 반영했습니다.');await render();
+      }catch(e){notify(explainError(e),true);refresh();}
+    };
+  }
+
+
   async function stipendAllocationPage(){
     const data=await api(`/api/stipend-allocations?year=${S.allocationYear}`);
     const editable=canEdit();
-    const body=data.people.map(p=>{
+    const body=data.people.filter(p=>!p.manual_only||S.stipendGraduates).map(p=>{
       const total=p.months.reduce((t,m)=>t+(m.amount_krw||0),0);
       return `<tr><th scope="row" class="source-name-sticky">${esc(p.name)}</th>${p.months.map((m,i)=>`<td>
         <input type="number" class="stipend-cell" min="0" step="1" data-rid="${p.id}" data-month="${i+1}"
           data-original="${m.amount_krw??''}" value="${m.amount_krw??''}" aria-label="${esc(p.name)} ${i+1}월 스타이펜드"
-          ${editable&&m.editable?'':'disabled'} placeholder="${m.editable?'':'—'}"/></td>`).join('')}
+          ${editable&&(m.editable||(m.manual_only&&S.stipendGraduates))?'':'disabled'} placeholder="${m.editable?'':'—'}" /></td>`).join('')}
         <td class="right"><strong>${money(total)}</strong></td></tr>`;
     }).join('')||'<tr><td colspan="14" class="empty">선택한 연도에 인건비 대상 연구원이 없습니다.</td></tr>';
     $('main').innerHTML=allocationModeTabs()+`<section class="panel stipend-workspace"><div class="list-header"><h3>스타이펜드 편성</h3>
       <label class="semester-choose">대상 연도<select id="stipend-year">${yyyyOptions(S.allocationYear)}</select></label></div>
-      <p class="explain">연구원별로 매월 스타이펜드로 받는 금액(원)을 입력하세요. 저장하면 연구원별 지급 편성의 재원 '스타이펜드'로 반영되어 편성합계·초과/부족에 포함됩니다. 칸을 비우면 편성이 해제됩니다.</p>
+      <label class="graduate-choice"><input id="stipend-graduates" type="checkbox" ${S.stipendGraduates?'checked':''}/> 졸업 후 수동 편성 허용</label>
+      <p class="explain">부족분 자동 계산은 ‘지원 대상 · 신청자료’에서 할 수 있습니다. 여기에서는 월별 금액(원)을 직접 입력하세요. 저장하면 연구원별 지급 편성의 재원 '스타이펜드'로 반영되어 편성합계·초과/부족에 포함됩니다. 칸을 비우면 편성이 해제됩니다.</p>
       <div class="table-wrap stipend-table"><table><thead><tr><th class="source-name-sticky">연구원</th>${Array.from({length:12},(_,i)=>`<th>${i+1}월</th>`).join('')}<th>연간합계</th></tr></thead>
         <tbody>${body}</tbody></table></div>
       ${editable?`<div class="actionbar"><button type="button" id="stipend-save" class="primary">변경한 칸 저장</button><span class="muted small" id="stipend-dirty">변경 없음</span></div>`:''}
       </section>`;
     bindAllocationModeTabs();
+    $('stipend-graduates').onchange=e=>{S.stipendGraduates=e.target.checked;render();};
     $('stipend-year').onchange=e=>{S.allocationYear=Number(e.target.value);render();};
     const changes=()=>[...document.querySelectorAll('.stipend-cell')].filter(x=>x.value.trim()!==x.dataset.original);
     document.querySelectorAll('.stipend-cell').forEach(x=>x.oninput=()=>{
@@ -2079,7 +2296,7 @@
   }
 
   const logTitles={
-    'plan.set':'과제 지급계획 변경','allocation.range':'기간별 인건비 편성','allocation.stipend':'스타이펜드 편성',
+    'plan.set':'과제 지급계획 변경','allocation.range':'기간별 인건비 편성','allocation.merge':'데이터 선택 병합','allocation.stipend':'스타이펜드 편성',
     'salary.adjustment':'결정인건비 특별 조정','salary.base_setting':'연구원 기본급 설정','salary.base_setting.delete':'연구원 기본급 설정 삭제','rate_policy.applied':'기본급 체계 변경',
     'refund.action':'환수 처리','refund.record':'환수 등록','refund.status':'환수 상태 변경','track.applied':'학위 트랙 변경',
     'opening.2026.final':'2026년 이월 차액 확정','payment.confirm':'지급 확인',
@@ -2142,6 +2359,98 @@
         `<p class="explain">접속 주소: ${esc(a.remote_host||'등록 안 됨')} · 백업 폴더: ${esc(a.backup_dir)}<br/>교수님이 서버 PC에서만 바꿀 수 있습니다.</p>`}
       ${a.backup_error?`<div class="banner errorbox">자동 백업 실패: ${esc(a.backup_error)}</div>`:`<p class="explain">하루 한 번 자동 백업하고 최근 30개를 보관합니다. 마지막 자동 백업: ${esc(a.last_backup||'아직 없음')}</p>`}</section>`;
   }
+  function mergePanel(){
+    return `<section class="panel merge-panel" id="merge-panel">
+      <div class="list-header"><h3>데이터 비교 · 선택 병합</h3><button type="button" id="merge-export">현재 데이터 비교용 ZIP 내보내기</button></div>
+      <p class="explain">현재 열린 교수님 데이터를 기준으로 비교합니다. 다른 PC에서 내보낸 비교용 ZIP, 백업 ZIP 또는 payroll.sqlite3를 선택하세요. 비교만으로 저장되지는 않습니다.</p>
+      <div class="merge-tools">${window.payrollWeb?.defaultFile?'<button type="button" class="primary" id="sync-default">기본 데이터 동기화</button>':''}<input type="file" id="merge-file" accept=".zip,.sqlite3" aria-label="비교할 백업 파일">
+      <button type="button" id="merge-preview" class="primary">차이 비교</button></div>
+      <div id="merge-message" role="status" aria-live="polite"></div>
+      <div id="merge-results"></div>
+      <details><summary>비교 범위와 주의 사항</summary>
+      <p>지급 편성, 이월금, 별도 조정, 환수, 연구원·과제 정보, 참여 기간, 개인 기본급과 트랙을 비교합니다. 결정인건비는 반영된 설정에 따라 다시 계산됩니다.</p>
+      <p>교수님 쪽에만 있는 기록은 삭제하지 않습니다. 신규 연구원·과제는 기본정보를 먼저 등록하고 다시 비교하세요. 참여 기간과 별도 조정은 행에 표시된 묶음 단위로 교체합니다.</p>
+      <p>계정·인증번호, 공통 급여 정책, 첨부파일, iRIMS 지급 증빙, 마감 기준본은 가져오지 않습니다. 신뢰하는 백업 파일만 사용하세요.</p></details>
+    </section>`;
+  }
+  function bindMerge(){
+    const input=$('merge-file'),preview=$('merge-preview'),output=$('merge-results'),msg=$('merge-message');
+    if(!input)return;
+    $('merge-export').onclick=()=>{if(confirm('연구원 이름과 인건비가 포함된 비교용 파일입니다. 교수님께만 안전하게 전달하세요. 로그인 정보와 첨부파일은 제외됩니다. 내보낼까요?'))openFile('/api/merge/export');};
+    const status=(text,error=false)=>{msg.textContent=text;msg.classList.toggle('merge-error',error);};
+    const busy=v=>{input.disabled=preview.disabled=v;output.inert=v;};
+    input.onchange=()=>{output.replaceChildren();status('');};
+    async function compare(done=''){
+      const file=input.files[0];
+      if(!file)return status('비교할 파일을 선택하세요.',true);
+      if(file.size>64*1024*1024)return status('64MB 이하의 백업 또는 DB 파일을 선택하세요.',true);
+      busy(true);output.replaceChildren();status(done+' 비교 중…');
+      try{
+        const {rows,token}=await upload('/api/merge/preview',file);
+        if(!rows.length){status(done+' 비교 범위에서 차이가 없습니다.');return;}
+        const selected=new Set();
+        status(done+` 차이 ${rows.length}건 · 선택 가능 ${rows.filter(x=>!x.blocked).length}건`);
+        output.innerHTML=`<div class="merge-tools">
+          <select id="merge-kind" aria-label="항목 종류"><option value="">전체 항목</option>${[...new Set(rows.map(x=>x.group))].map(g=>`<option>${esc(g)}</option>`).join('')}</select>
+          <input type="search" id="merge-search" aria-label="차이 검색" placeholder="이름, 월, 과제명 검색">
+          <label><input type="checkbox" id="merge-available"> 선택 가능만</label>
+          <button id="merge-clear">선택 해제</button></div>
+          <div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="merge-all" aria-label="화면에 표시된 항목 전체 선택"></th>
+          <th>구분</th><th>연구원 · 과제</th><th>기간</th><th>항목</th><th>교수님 데이터 · 현재</th><th>비교 파일 · 반영값</th></tr></thead>
+          <tbody id="merge-list"></tbody></table></div>
+          <div class="merge-tools"><strong id="merge-count"></strong><button class="primary" id="merge-save" disabled>백업 후 선택 항목 반영</button></div>
+          <p class="muted small">체크한 행만 오른쪽 값으로 바뀝니다. 검색으로 가려진 선택도 포함됩니다. 백업이 실패하면 병합이 중단됩니다.</p>`;
+        const list=$('merge-list'),all=$('merge-all'),save=$('merge-save');
+        let shown=[];
+        function refresh(){
+          const available=shown.filter(x=>!x.blocked),n=available.filter(x=>selected.has(x.id)).length;
+          all.checked=n>0&&n===available.length;all.indeterminate=n>0&&n<available.length;all.disabled=!available.length;
+          $('merge-count').textContent=`표시 ${shown.length}건 · 선택 ${selected.size}건`+(selected.size>n?` (검색 밖 ${selected.size-n}건)`:'');
+          save.disabled=!selected.size;
+        }
+        function draw(){
+          const kind=$('merge-kind').value,query=$('merge-search').value.trim().toLowerCase();
+          shown=rows.filter(x=>(!kind||x.group===kind)&&(!$('merge-available').checked||!x.blocked)&&
+            [x.person,x.month,x.label,x.old,x.new].join(' ').toLowerCase().includes(query));
+          list.innerHTML=shown.map(x=>`<tr class="${x.blocked?'merge-blocked':''}">
+            <td><input type="checkbox" data-merge-id="${x.id}" aria-label="${esc(x.person+' '+x.month+' '+x.label)}" ${x.blocked?'disabled':''} ${selected.has(x.id)?'checked':''}></td>
+            <td>${esc(x.group)}</td><td>${esc(x.person)}</td><td>${esc(x.month)}</td>
+            <td>${esc(x.label)}${x.blocked?`<small>${esc(x.blocked)}</small>`:''}</td>
+            <td>${esc(x.old)}</td><td>${esc(x.new)}</td></tr>`).join('')||'<tr><td colspan="7">조건에 맞는 차이가 없습니다.</td></tr>';
+          refresh();
+        }
+        list.onchange=e=>{const id=+e.target.dataset.mergeId;if(e.target.checked)selected.add(id);else selected.delete(id);refresh();};
+        all.onchange=()=>{for(const x of shown)if(!x.blocked)all.checked?selected.add(x.id):selected.delete(x.id);draw();};
+        $('merge-clear').onclick=()=>{selected.clear();draw();};
+        $('merge-search').oninput=$('merge-kind').onchange=$('merge-available').onchange=draw;
+        draw();
+        save.onclick=async()=>{
+          if(!selected.size||input.files[0]!==file)return;
+          const summary=[...new Set(rows.map(x=>x.group))].map(g=>[g,rows.filter(x=>x.group===g&&selected.has(x.id)).length]).filter(x=>x[1]).map(([g,n])=>g+' '+n+'건').join(', ');
+          if(!confirm(`교수님 데이터를 먼저 백업하고 선택한 ${selected.size}건을 변경할까요?\n${summary}\n\n비교 파일: ${file.name}\n필터 밖에 선택한 항목도 포함됩니다.`))return;
+          busy(true);status('백업 및 병합 중…');
+          try{
+            const result=await upload('/api/merge/apply',file,{token,selected:JSON.stringify([...selected])});
+            notify(`${result.count}건 반영 완료`);
+            if(input.isConnected)await compare(`${result.count}건 반영 완료 · 백업 ${result.backup}\n`);
+          }catch(e){status(explainError(e),true);}
+          finally{busy(false);}
+        };
+      }catch(e){status(done+explainError(e),true);}
+      finally{busy(false);}
+    }
+    preview.onclick=()=>compare();
+    if($('sync-default'))$('sync-default').onclick=async()=>{
+      try{
+        const incoming=await window.payrollWeb.defaultFile();
+        if(!input.isConnected)return;
+        const files=new DataTransfer();files.items.add(incoming);input.files=files.files;
+        await compare('기본 데이터와 비교했습니다. ');
+      }catch(e){status(explainError(e),true);}
+    };
+  }
+
+
   async function settings(){
     const isAdmin=S.user.role==='APPROVER';
     const effectiveMonth=isoMonth; // automatic current month, or 2027-01 before program start
@@ -2174,7 +2483,7 @@
       <td style="max-width:260px;white-space:normal">${esc(r.reason)}${r.decision_note?`<div class="mini">검토: ${esc(r.decision_note)}</div>`:''}</td>
       <td>—</td></tr>`);
     $('main').innerHTML=
-    `    <section class="panel"><div class="settings-toolbar"><h3>기본급 체계 현황</h3><div class="settings-toolbar-actions">
+    `${access.can_manage?mergePanel():''}<section class="panel"><div class="settings-toolbar"><h3>기본급 체계 현황</h3><div class="settings-toolbar-actions">
       ${isAdmin?`<button type="button" class="primary" id="rate-new-toggle" aria-expanded="${S.rateFormOpen}" aria-controls="salary-policy-panel">${S.rateFormOpen?'− 등록창 닫기':'+ 새 기본급 체계 등록'}</button>`:''}</div></div>
       <div class="callout">${rates.rate_policy_id?`자동 기준월 <b>${esc(effectiveMonth)}</b> · 적용 체계: <b>${esc(rates.effective_rate_reference)} ~ ${esc(rates.rate_end_month||'종료월 미정')}</b> (체계 #${rates.rate_policy_id})`:
       `<b>${esc(effectiveMonth)} 기준 등록된 기본급 체계가 없습니다.</b> 새 체계를 등록하기 전까지 해당 월의 결정인건비 계산은 불가능합니다.`}</div>
@@ -2202,6 +2511,7 @@
       ${history}</section>
     ${accessHTML(access)}
     `;
+    bindMerge();
     if(!window.payrollWeb){bindForm('access-user',async d=>{await api('/api/access/users',d);return `${d.name}님의 인증번호를 저장했습니다.`;});
     bindForm('access-server',async d=>{const r=await api('/api/access/server',d);if(r.backup_error)throw new Error(`설정은 저장했지만 백업하지 못했습니다. ${r.backup_error}`);return '서버 설정을 저장했습니다.';});}
     document.querySelectorAll('[data-remove-user]').forEach(b=>b.onclick=async()=>{

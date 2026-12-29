@@ -1170,3 +1170,67 @@ button,.panel button{font-size:14px;line-height:1.35;}
 .sync-banner{position:fixed;z-index:60;left:50%;bottom:22px;transform:translateX(-50%);display:flex;align-items:center;gap:14px;max-width:min(760px,92vw);padding:12px 16px;border-radius:12px;background:#fff6df;border:1px solid #e3c069;color:#5b4310;font-weight:650;box-shadow:0 8px 24px rgba(20,45,65,.18)}
 .sync-banner.hidden{display:none}
 .sync-banner button{flex:none;white-space:nowrap}
+
+.pool-option[hidden],#allocation-export-all[hidden]{display:none!important}
+.pool-option:not([hidden]),.aid label{display:flex;align-items:center;flex-direction:row;gap:7px;cursor:pointer}
+.pool-option input,.aid input[type=checkbox]{width:17px;height:17px;accent-color:#126778}
+.aid .actionbar,.aid-summary{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:12px 0}
+.aid select{width:auto}
+.aid-summary{background:#edf6f7;padding:16px 20px;border-radius:12px;gap:12px 36px;color:#37576a}
+.aid-summary b{font-size:20px;margin-left:6px;color:#125f71}
+.aid table{width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}
+.aid th,.aid td{padding:13px 10px;text-align:right}
+.aid thead th,.aid tbody th{text-align:center}
+.aid .funded{color:#11775f;font-weight:700;background:#effaf5}
+.aid .gap-value{background:#edf5ff;color:#164e84;font-weight:800}
+.aid .table-wrap{overflow:auto}
+.aid+.aid{margin-top:18px}
+.aid{container-type:inline-size}
+@container (max-width:1100px){
+.aid table th,.aid table td{padding:12px 4px;font-size:13px;letter-spacing:-.25px}
+.aid table label{font-size:13px;gap:3px}
+}
+.aid tbody th{position:sticky;left:0;background:white;z-index:1}
+
+.gap-year .gap-tools,.gap-year label,.gap-year .actionbar{display:flex;align-items:center;gap:8px;flex-direction:row}
+.gap-year .gap-tools{flex-wrap:wrap;gap:12px;background:#edf6f7;border-radius:12px;padding:14px 16px;margin:16px 0}
+.gap-year select{width:auto;min-width:82px}
+.gap-year input[type=checkbox]{width:16px;height:16px;accent-color:#156880;margin:0}
+#gap-count{font-weight:800;color:#155670;margin-left:auto}
+.gap-note{text-align:right;font-size:13px;color:#526779;margin:14px 0 10px}
+.gap-year .annual-grid table{width:100%;min-width:850px}
+.gap-year .annual-grid :is(td,th){min-width:46px;padding:12px 6px}
+.gap-year .annual-grid .annual-name{min-width:104px;padding-left:12px}
+.gap-year .annual-grid .annual-sum{min-width:100px;padding-right:12px}
+.gap-year .annual-grid button{background:none;color:inherit;min-height:0;padding:0;border:none;font:inherit;text-decoration:underline;text-underline-offset:4px}
+.gap-year .annual-grid thead th.gap-range{background:#166479;color:#fff}
+.gap-year .annual-grid td.aid-positive{color:#164b69;font-weight:750}
+.gap-year .annual-grid td.gap-range.aid-positive{background:#e5f6f3;color:#086957}
+.gap-year .annual-grid .aid-muted{color:#708497}
+.gap-year .annual-grid .aid-locked{color:#965221;background:#fff5e8}
+.gap-year+.aid{margin-top:18px}
+
+.gap-year .annual-grid{overflow-x:auto}
+.gap-year .annual-grid :is(td,th):not(.annual-name,.annual-sum){white-space:nowrap;padding-inline:5px;font-size:clamp(12px,.9vw,14px);letter-spacing:-.25px}
+
+.annual-detail-table>tfoot>tr>*{padding:15px 12px;font-weight:800;border-top:2px solid #bcd2de;white-space:nowrap}
+
+.merge-panel{margin-bottom:18px}
+.merge-tools,.merge-tools label{display:flex;align-items:center;flex-wrap:wrap;gap:12px;flex-direction:row;margin:12px 0}
+.merge-panel input:not([type=checkbox]),.merge-panel select{width:auto;max-width:100%}
+.merge-panel input[type=checkbox]{width:17px;height:17px;accent-color:#146a79;vertical-align:middle;cursor:pointer}
+.merge-panel .table-wrap{max-height:55vh;overflow:auto}
+.merge-panel table{min-width:850px;width:100%;font-variant-numeric:tabular-nums}
+.merge-panel thead th{position:sticky;top:0;background:#e9f2f7;z-index:1}
+.merge-panel td{white-space:normal;overflow-wrap:anywhere;min-width:84px}
+.merge-panel td:first-child{min-width:42px}
+.merge-panel td:nth-last-child(-n+2){width:22%;white-space:pre-wrap}
+.merge-panel td:last-child{background:#eef9f6;color:#146752;font-weight:700}
+.merge-panel tr:has(input:checked) td{background:#dbf1f8}
+.merge-panel .merge-blocked td{background:#f6f7f9;color:#657687}
+.merge-panel small{display:block;color:#8e5019}
+#merge-message{white-space:pre-line;overflow-wrap:anywhere;color:#105f65;font-weight:700}
+#merge-message.merge-error{color:#9e2730}
+.merge-panel details{margin-top:12px;color:#52677c;font-size:14px}
+.merge-panel summary{cursor:pointer;font-weight:700}
+#merge-save{margin-left:auto}

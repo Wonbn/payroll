@@ -247,9 +247,15 @@ def newer_change(key: str, seen: int):
     return max(other,key=lambda w:w['rev']) if other else None
 
 
+# Domain handlers in a merge must share one transaction, including their audit events.
+_MERGE_DB=ContextVar('merge_transaction',default=None)
 @contextmanager
 def db(write=False):
     global _REV
+    joined=_MERGE_DB.get()
+    if joined is not None:
+        yield joined
+        return
     if write:
         WRITE_LOCK.acquire()
     c = db_connect()
@@ -369,6 +375,9 @@ def init_db():
         # v0.3.15: legacy projects continue to require payroll-role assignments.
         # This is a visibility/workflow flag, not a historical salary recalculation.
         project_columns={col[1] for col in c.execute('PRAGMA table_info(projects)')}
+        if 'pooling' not in project_columns:
+            c.execute('ALTER TABLE projects ADD COLUMN pooling INTEGER NOT NULL DEFAULT 0 CHECK(pooling IN (0,1))')
+            c.execute("UPDATE projects SET pooling=1 WHERE kind='NATIONAL'")
         if 'requires_assignment' not in project_columns:
             c.execute('''ALTER TABLE projects ADD COLUMN requires_assignment INTEGER NOT NULL
                          DEFAULT 1 CHECK(requires_assignment IN (0,1))''')
@@ -1383,8 +1392,9 @@ def researcher_monthly_status(rid:int,year:int=2027,u=Depends(current_user)):
             profile,stage=period_profile(c,r,month)
             status=(stage['stage'] if stage else 'NOT_ENROLLED')
             after_graduation=bool(graduation_month_of(r) and month>graduation_month_of(r))
-            effective=(salary_detail(c,r,month) if profile is not None else None)
-            if after_graduation and effective is None:
+            version=best_version(c,month)
+            effective=salary_detail(c,r,month,version['id'] if version else None)
+            if after_graduation:
                 status='GRADUATED'
             months.append({'month':month,'academic_stage':status,
                            'academic_label':academic_stage_display(status, r['official_program']),
@@ -1394,7 +1404,7 @@ def researcher_monthly_status(rid:int,year:int=2027,u=Depends(current_user)):
                            'incentive_krw':(effective.get('lead_bonus_krw',0)+effective.get('participant_bonus_krw',0)) if effective else None,
                            'salary_krw':effective.get('salary_krw') if effective else None,
                            'payable':bool(effective),
-                           'no_pay_reason':'졸업 이후에는 급여 지급대상에서 제외됩니다.' if after_graduation and not effective else None,
+                           'no_pay_reason':'졸업 후에는 월별 상세 결정인건비에서 예외로 입력할 수 있습니다.' if after_graduation and not effective else None,
                            'error':effective.get('error') if effective else None})
         current=korea_current_month()
         return {'researcher_id':rid,'year':year,'as_of':current,'months':months,
@@ -1791,6 +1801,12 @@ def list_projects(include_deleted:bool=False,u=Depends(current_user)):
         return rows(c,sql+' ORDER BY p.start_date DESC,p.id DESC',tuple(args))
 
 
+def pooling_flag(kind,value):
+    if kind!='NATIONAL':return 0
+    if value not in (0,1,'0','1'):raise HTTPException(422,'풀링제 여부를 확인해 주세요.')
+    return int(value)
+
+
 def required_assignment_flag(value):
     if value in (True, 1, '1', 'true', 'True'):
         return 1
@@ -1819,9 +1835,9 @@ def add_project(p:dict,u=Depends(current_user)):
     start,end=project_dates(p.get('start_date'),p.get('end_date'),status)
     requires_assignment=required_assignment_flag(p.get('requires_assignment',1))
     with db(write=True) as c:
-        cur=c.execute('''INSERT INTO projects(sponsor,name,kind,start_date,end_date,status,note,requires_assignment)
-                         VALUES(?,?,?,?,?,?,?,?)''',
-                      (sponsor,name,kind,start,end,status,str(p.get('note',''))[:2000],requires_assignment))
+        cur=c.execute('''INSERT INTO projects(sponsor,name,kind,start_date,end_date,status,note,requires_assignment,pooling)
+                         VALUES(?,?,?,?,?,?,?,?,?)''',
+                      (sponsor,name,kind,start,end,status,str(p.get('note',''))[:2000],requires_assignment,pooling_flag(kind,p.get('pooling',1))))
         rid=cur.lastrowid
         c.execute('INSERT INTO sources(name,kind,project_id) VALUES(?,?,?)',(name,kind,rid))
         audit(c,u['id'],'project.create',rid,{'kind':kind})
@@ -1890,7 +1906,7 @@ def detail_project(pid:int,u=Depends(current_user)):
 def change_project(pid:int,p:dict,u=Depends(current_user)):
     'Correct every project master field in place, including name and kind.'
     allowed(u,'ADMIN')
-    accepted={'sponsor','name','kind','start_date','end_date','status','note','requires_assignment'}
+    accepted={'sponsor','name','kind','start_date','end_date','status','note','requires_assignment','pooling'}
     if not p or set(p)-accepted:
         extras=sorted(set(p)-accepted)
         raise HTTPException(422,('지원되지 않는 과제 항목: '+', '.join(extras)) if extras else '수정할 과제 정보를 입력해 주세요.')
@@ -1908,9 +1924,10 @@ def change_project(pid:int,p:dict,u=Depends(current_user)):
             data['start_date'],data['end_date'],data['status'])
         data['note']=str(data['note'] or '')[:2000]
         data['requires_assignment']=required_assignment_flag(data['requires_assignment'])
-        c.execute('''UPDATE projects SET sponsor=?,name=?,kind=?,start_date=?,end_date=?,status=?,note=?,requires_assignment=?
+        data['pooling']=pooling_flag(data['kind'],p.get('pooling',old['pooling'] if old['kind']=='NATIONAL' else 1))
+        c.execute('''UPDATE projects SET sponsor=?,name=?,kind=?,start_date=?,end_date=?,status=?,note=?,requires_assignment=?,pooling=?
                      WHERE id=?''',(data['sponsor'],data['name'],data['kind'],data['start_date'],
-                                  data['end_date'],data['status'],data['note'],data['requires_assignment'],pid))
+                                  data['end_date'],data['status'],data['note'],data['requires_assignment'],data['pooling'],pid))
         c.execute('UPDATE sources SET name=?,kind=? WHERE project_id=?',
                   (data['name'],data['kind'],pid))
         changes={k:{'before':old.get(k),'after':data[k]} for k in accepted if old.get(k)!=data[k]}
@@ -2998,12 +3015,47 @@ def researcher_is_active(r,month,c=None):
             and (not grad or month<=grad))
 
 
+def after_graduation(c,r,month):
+    # Manual graduation is a display flag, not a retroactive change of academic dates.
+    if r['archived'] or r['deleted_at'] or month<max(OPERATIONS_START_MONTH,r['payroll_start']):
+        return False
+    grad=graduation_month_of(r) or (r['payroll_end'] if r['manual_graduated'] else None)
+    return bool(grad and month>grad and not researcher_is_active(r,month,c))
+
+
+def can_allocate(c,r,month):
+    return researcher_is_active(r,month,c) or after_graduation(c,r,month)
+
+
+def graduate_salary(c,r,month,vid):
+    # A payment alone never creates a salary entitlement. No automatic salary after graduation.
+    if not vid or vid<0:return None
+    rid=r['id']
+    adds=rows(c,"""SELECT id,amount_krw,category,reason,graduation_exception FROM adjustments
+                    WHERE version_id=? AND researcher_id=?""",(vid,rid))
+    if not adds and not c.execute('SELECT 1 FROM plans WHERE version_id=? AND researcher_id=?',(vid,rid)).fetchone():
+        return None
+    for x in adds:
+        if x['graduation_exception']:x['category']='GRADUATION_EXCEPTION'
+    total=sum(x['amount_krw'] for x in adds)
+    tr=effective_track(c,rid,month)
+    result=dict(researcher_id=rid,name=r['name'],department=r['department'],track=tr,original_track=tr,
+        base_krw=0,base_label=None,nominal_base_krw=0,rate_policy_id=None,is_intern=False,lead_count=0,
+        participant_count=0,lead_bonus_krw=0,participant_bonus_krw=0,graduation_month=graduation_month_of(r),
+        graduation_zero_window=True,post_graduation=True,academic_stage='GRADUATED',adjustments=adds,
+        adjustment_krw=total,salary_krw=total,assignments=[])
+    if any(not x['graduation_exception'] for x in adds):
+        result['error']='졸업 후 일반 조정 내역을 확인하고 졸업 예외로 다시 등록하세요.'
+    return result
+
+
 def salary_detail(c,r,month,version_id=None):
     """Recalculate a *draft* using current authorized tracks and assignment dates."""
     if month < OPERATIONS_START_MONTH:
         return None  # 2026 closes through the separately entered final balance.
     period_r,stage=period_profile(c,r,month)
-    if period_r is None or not researcher_is_active(r,month,c):return None
+    if period_r is None or not researcher_is_active(r,month,c):
+        return graduate_salary(c,r,month,version_id) if after_graduation(c,r,month) else None
     is_intern=bool(stage and stage['stage']=='INTERN')
     tr='INTERN' if is_intern else effective_track(c,r['id'],month)
     if stage and stage['stage']=='DOCTOR':
@@ -3109,10 +3161,10 @@ def combined_view(c,month,version):
     if version and version['status']!='DRAFT' and version['salary_snapshot']:
         salary_map={x['researcher_id']:x for x in json.loads(version['salary_snapshot'])}
     else:
-        salary_map={r['id']:salary_detail(c,r,month,vid) for r in rs if researcher_is_active(r,month,c)}
+        salary_map={r['id']:d for r in rs if (d:=salary_detail(c,r,month,vid)) is not None}
     result=[]
     for r in rs:
-        if not researcher_is_active(r,month,c) and not (version and version['status']!='DRAFT' and r['id'] in salary_map):
+        if r['id'] not in salary_map and not researcher_is_active(r,month,c):
             continue
         s=salary_map.get(r['id'])
         if s is None:s={'researcher_id':r['id'],'name':r['name'],'error':'이전 확정 기록에 연구원이 없습니다.'}
@@ -3179,7 +3231,8 @@ def monthly_payroll_report(c,month,version):
         refund=refunds.get((person['researcher_id'],month),0)
         net=person['plan_total_krw']-refund
         salary=person.get('salary_krw')
-        person.update(refund_completed_krw=refund,net_plan_total_krw=net,
+        person.update(has_payroll_activity=bool(person.get('salary_krw') or person['plan_total_krw'] or refund),
+                      refund_completed_krw=refund,net_plan_total_krw=net,
                       net_difference_krw=net-salary if salary is not None else None)
     return people
 
@@ -3190,7 +3243,10 @@ def get_payroll(month:str,u=Depends(current_user)):
     m=month_checked(month)
     with db() as c:
         v=best_version(c,m)
-        return {'month':m,'version':dict(v) if v else None,
+        candidates=[dict(researcher_id=r['id'],name=r['name'],graduation_month=graduation_month_of(r),
+                         track=effective_track(c,r['id'],m)) for r in rows(c,'SELECT * FROM researchers ORDER BY name')
+                    if after_graduation(c,r,m)]
+        return {'month':m,'version':dict(v) if v else None,'graduate_candidates':candidates,
                 'current_month':korea_current_month(),
                 'people':monthly_payroll_report(c,m,v),
                 'history':rows(c,'SELECT id,revision,status,created_at,submitted_at,reviewed_at FROM month_versions WHERE month=? ORDER BY revision DESC',(m,))}
@@ -3206,11 +3262,13 @@ def set_plan(month:str,p:dict,u=Depends(current_user)):
     if amount is not None: money(amount)
     with db(write=True) as c:
         r=one(c,'SELECT * FROM researchers WHERE id=?',(rid,))
-        if not researcher_is_active(r,month,c):raise HTTPException(422,'해당 월 급여 대상 연구원이 아닙니다.')
-        source=one(c,'''SELECT s.id,s.project_id,pr.start_date FROM sources s LEFT JOIN projects pr ON pr.id=s.project_id
+        if not can_allocate(c,r,month):raise HTTPException(422,'해당 월 급여 대상 연구원이 아닙니다.')
+        source=one(c,'''SELECT s.id,s.project_id,pr.start_date,pr.end_date FROM sources s LEFT JOIN projects pr ON pr.id=s.project_id
                  WHERE s.id=? AND (s.project_id IS NULL OR pr.deleted_at IS NULL)''',(sid,))
         if source['project_id'] and not source['start_date']:
             raise HTTPException(422,'과제 수행기간을 먼저 등록해 주세요.')
+        if source['project_id'] and amount and not (source['start_date'][:7]<=month<=(source['end_date'] or '')[:7]):
+            raise HTTPException(422,'과제 수행기간 밖입니다. 지급월을 확인하세요.')
         v=draft_version(c,month,u['id'])
         expected=p.get('expected_edit_revision')
         if not isinstance(expected,int) or expected!=v['edit_revision']:
@@ -3252,15 +3310,15 @@ def add_adjustment(month:str,p:dict,u=Depends(current_user)):
     reason=required_text(p.get('reason'),500,'조정 사유')
     with db(write=True) as c:
         r=one(c,'SELECT * FROM researchers WHERE id=?',(rid,))
-        if not researcher_is_active(r,month,c):raise HTTPException(422,'해당 월 급여 대상 연구원이 아닙니다.')
+        if not can_allocate(c,r,month):raise HTTPException(422,'해당 월 급여 대상 연구원이 아닙니다.')
         _,academic_stage=period_profile(c,r,month)
         if academic_stage and academic_stage['stage']=='INTERN':
             raise HTTPException(422,'입학 전 기간에는 과제·특별 인센티브를 추가할 수 없습니다. 금액은 연구원의 기본급 설정에서 바꿔 주세요.')
-        if graduation_hold(r,month,c):
+        if graduation_hold(r,month,c) or after_graduation(c,r,month):
             if kind!='GRADUATION_EXCEPTION' or amt<=0:
-                raise HTTPException(422,'졸업 직전월·졸업월에는 사유가 있는 양수의 졸업 예외 지급만 등록할 수 있습니다.')
+                raise HTTPException(422,'졸업 직전월부터는 사유와 양수의 예외 결정액을 입력하세요.')
         elif kind=='GRADUATION_EXCEPTION':
-            raise HTTPException(422,'졸업 예외 지급은 졸업 직전월 또는 졸업월에만 등록할 수 있습니다.')
+            raise HTTPException(422,'졸업 예외 결정액은 졸업 직전월부터 등록할 수 있습니다.')
         v=draft_version(c,month,u['id'])
         if p.get('expected_edit_revision')!=v['edit_revision']:
             raise HTTPException(409,'다른 사용자가 이 월을 수정했습니다. 새로고침해 주세요.')
@@ -3309,15 +3367,13 @@ def close_month(month:str,p:dict,u=Depends(current_user)):
         if not data:errors.append('활성 연구원이 없습니다.')
         for r in data:
             if r.get('error'):errors.append(f"{r['name']}: {r['error']}");continue
-            if not r['has_plan']:errors.append(f"{r['name']}: 계획금액이 미입력 상태입니다. 0원도 명시적으로 입력하세요.")
-            if r.get('graduation_zero_window') and r['plan_total_krw']>0 and r['adjustment_krw']==0:
-                errors.append(f"{r['name']}: 졸업 직전월·당월에 지급계획을 만들려면 사유 있는 졸업 예외 지급을 등록하세요.")
+            if not r['has_plan'] and not (r.get('graduation_zero_window') and r['salary_krw']==0):errors.append(f"{r['name']}: 계획금액이 미입력 상태입니다. 0원도 명시적으로 입력하세요.")
             if r['national_krw']>r['national_limit_krw']:
                 errors.append(f"{r['name']}: 국가과제 참여율 {r['national_percent']}%로 100%를 초과했습니다.")
-            if r['difference_krw']!=0:
+            if r['difference_krw']!=0 and not (r.get('graduation_zero_window') and r['salary_krw']==0):
                 warnings.append(f"{r['name']}: 결정인건비와 계획금액의 차이 {r['difference_krw']:,}원")
         if warnings and not reason: errors.append('금액 차이가 있다면 사유를 입력해야 합니다.')
-        projects=rows(c,"SELECT id,name FROM projects WHERE deleted_at IS NULL AND status='ACTIVE' AND substr(start_date,1,7)<=? AND substr(end_date,1,7)>=?",(month,month))
+        projects=rows(c,"SELECT id,name FROM projects WHERE deleted_at IS NULL AND requires_assignment=1 AND status='ACTIVE' AND substr(start_date,1,7)<=? AND substr(end_date,1,7)>=?",(month,month))
         for project in projects:
             leads=c.execute("""SELECT COUNT(*) n FROM assignments WHERE project_id=? AND role='LEAD'
                      AND start_month<=? AND end_month>=?""",(project['id'],month,month)).fetchone()['n']
@@ -3346,7 +3402,9 @@ def disabled_month_decision(vid:int,p:dict,u=Depends(current_user)):
     raise HTTPException(410,'교수님의 인건비 승인 기능은 제거되었습니다.')
 
 def payroll_person_visible(person, current_month, hide_expired=False, hide_manual_graduated=False):
-    """Report-only filter. Never removes or modifies researcher and wage history."""
+    """Hide only graduates without salary, allocation or completed refunds in the report period."""
+    if person.get('has_payroll_activity') or person.get('refund_completed_krw'):
+        return True
     grad=person.get('graduation_month_current') or person.get('graduation_month')
     if hide_expired and grad and grad<current_month:
         return False
@@ -3821,6 +3879,12 @@ def salary_parts(d,total):
 
 
 def annual_salary_rows(c,year):
+    # Only count the current version of each month, never superseded plans.
+    versions={m:best_version(c,m) for m in (f'{year:04d}-{mo:02d}' for mo in range(1,13)) if m>=OPERATIONS_START_MONTH}
+    funded=set()
+    for version in versions.values():
+        if version:
+            funded.update(x[0] for x in c.execute('SELECT DISTINCT researcher_id FROM plans WHERE version_id=? AND amount_krw<>0',(version['id'],)))
     persons=rows(c,'SELECT * FROM researchers ORDER BY id')
     report=[]
     for r in persons:
@@ -3832,7 +3896,7 @@ def annual_salary_rows(c,year):
                 cells.append({'month':m,'amount_krw':old['amount_krw'] if old else None,'source':'IMPORTED' if old else 'UNAVAILABLE',
                               'parts':salary_parts(None,old['amount_krw'] if old else None)})
                 continue
-            v=best_version(c,m)
+            v=versions[m]
             snap=None
             if v and v['status']!='DRAFT' and v['salary_snapshot']:
                 try: snap=next((x for x in json.loads(v['salary_snapshot']) if x.get('researcher_id')==r['id']),None)
@@ -3842,7 +3906,7 @@ def annual_salary_rows(c,year):
             else:
                 # Archival or soft deletion does not erase historical eligibility.
                 old_r={**r,'archived':0,'deleted_at':None}
-                try: d=salary_detail(c,old_r,m,v['id'] if v else None) if researcher_is_active(old_r,m,c) else None
+                try: d=salary_detail(c,old_r,m,v['id'] if v else None)
                 except HTTPException as e:
                     d={'error':str(e.detail)}
                 if d and d.get('error'):
@@ -3862,10 +3926,11 @@ def annual_salary_rows(c,year):
         # graduate must be absent from the fully blank 2028 report even when
         # someone browses 2028 from a computer still in calendar year 2026.
         graduated_by_report_year=bool(r.get('manual_graduated') or (grad and grad<=f'{year:04d}-12'))
-        if graduated_by_report_year and not (has_numeric_salary or has_error):
+        has_activity=r['id'] in funded or any(x['amount_krw'] for x in cells)
+        if graduated_by_report_year and not (has_numeric_salary or has_error or has_activity):
             continue
         report.append({'researcher_id':r['id'],'name':r['name'],'degree':r['degree'],
-            'has_numeric_salary':has_numeric_salary,
+            'has_numeric_salary':has_numeric_salary,'has_payroll_activity':has_activity,
             'graduation_month':graduation_month_of(r),'is_graduated_now':researcher_is_graduated(r),
             'archived':bool(r['archived']),
             'months':cells,'total_krw':sum(x['amount_krw'] for x in cells if x['amount_krw'] is not None)})
@@ -4099,7 +4164,7 @@ def save_allocation_range(p:dict,u=Depends(current_user)):
         # Validate all months BEFORE making any changes. The surrounding transaction is atomic.
         before_amounts={}
         for m in months:
-            if not researcher_is_active(r,m,c):raise HTTPException(422,f'{m}: 급여 관리 대상 기간이 아닙니다.')
+            if not can_allocate(c,r,m):raise HTTPException(422,f'{m}: 급여 관리 대상 기간이 아닙니다.')
             if src['project_id'] and not (src['start_date'][:7]<=m<=src['end_date'][:7]):
                 raise HTTPException(422,f'{m}: 과제 수행기간 밖입니다. 과제기간을 먼저 확인하세요.')
             v=best_version(c,m)
@@ -4126,9 +4191,6 @@ def save_allocation_range(p:dict,u=Depends(current_user)):
                 cap=NATIONAL_LIMIT.get(effective_track(c,rid,m),0)
                 if cap and already+amount>cap:
                     raise HTTPException(422,f'{m}: 국가과제 참여율 100% 초과 ({already+amount:,}원 / 기준 {cap:,}원).')
-            if graduation_hold(r,m) and amount and (v is None or not c.execute('''SELECT 1 FROM adjustments
-                 WHERE version_id=? AND researcher_id=? AND graduation_exception=1 AND amount_krw>0''',(v['id'],rid)).fetchone()):
-                raise HTTPException(422,f'{m}: 졸업 직전월·당월은 별도 예외 인건비 조정액을 먼저 등록해야 합니다.')
         for m in months:
             v=draft_version(c,m,u['id'])
             if amount is None:
@@ -4627,7 +4689,7 @@ def semester_validate(c,label,items):
         for item in items:
             rid,sid=item['researcher_id'],item['source_id']
             person=one(c,'SELECT * FROM researchers WHERE id=?',(rid,))
-            if not researcher_is_active(person,m,c):
+            if not can_allocate(c,person,m):
                 conflicts.append(f"{item['name']} · {m}: 인건비 대상 기간이 아닙니다.")
                 continue
             v_status=v['status'] if v else None
@@ -4707,6 +4769,108 @@ def stipend_source(c):
     return one(c,"SELECT id,name FROM sources WHERE kind='STIPEND' AND project_id IS NULL")
 
 
+def support_month(c,m,v):
+    totals={}
+    if v:
+        for x in rows(c,'''SELECT pl.researcher_id rid,s.kind,sum(pl.amount_krw) amount
+          FROM plans pl JOIN sources s ON s.id=pl.source_id
+          WHERE pl.version_id=? GROUP BY pl.researcher_id,s.kind''',(v['id'],)):
+            totals.setdefault(x['rid'],{})[x['kind']]=x['amount']
+    return totals
+
+
+def support_cell(c,r,m,v,amounts):
+    rid=r['id']
+    _,period=period_profile(c,r,m)
+    stage=period['stage'] if period else effective_track(c,rid,m)
+    if stage=='LINKED_MASTER':stage='MASTER'
+    active=researcher_is_active(r,m,c)
+    target={'MASTER':800000,'DOCTOR':1100000}.get(stage) if active else None
+    reason=''
+    if not target:reason='학적 확인' if stage=='ADMISSION_PENDING' else '대상 외'
+    elif graduation_hold(r,m,c) and not (v and c.execute(
+        'SELECT 1 FROM adjustments WHERE version_id=? AND researcher_id=? AND graduation_exception=1 AND amount_krw>0',
+        (v['id'],rid)).fetchone()):reason='졸업 보류'
+    current=amounts.get('STIPEND',0)
+    base=sum(amounts.values())-current
+    gap=max(0,target-base) if target and not reason else None
+    paid=c.execute("""SELECT 1 FROM payment_confirmations pc JOIN sources s ON s.id=pc.source_id
+        WHERE pc.month=? AND pc.researcher_id=? AND s.kind='STIPEND' AND pc.amount_krw>0""",(m,rid)).fetchone()
+    return dict(stage={'MASTER':'석사','DOCTOR':'박사','INTERN':'인턴'}.get(stage,'—'),
+        institution=amounts.get('INSTITUTION',0),bk=amounts.get('BK',0),base=base,target=target,
+        suggested=gap,reason=reason,locked=bool(paid or (v and v['status']=='SUBMITTED')))
+
+
+@app.get('/api/exports/applications/{year}')
+def export_applications(year:int,start:int=1,end:int=12,u=Depends(current_user)):
+    allowed(u,'ADMIN','APPROVER')
+    year=annual_year(year)
+    if not 1<=start<=end<=12:raise HTTPException(422,'추출 월 범위를 확인하세요.')
+    from openpyxl.utils import get_column_letter
+    months=list(range(start,end+1))
+    groups={'풀링제':{},'기관계정':{},'스타이펜드':{}}
+    with db() as c:
+        for i,mo in enumerate(months):
+            v=best_version(c,f'{year}-{mo:02d}')
+            if not v:continue
+            for row in rows(c,"""SELECT r.id,r.name,s.kind,p.id pid,p.name project,pl.amount_krw amount
+              FROM plans pl JOIN researchers r ON r.id=pl.researcher_id JOIN sources s ON s.id=pl.source_id
+              LEFT JOIN projects p ON p.id=s.project_id
+              WHERE pl.version_id=? AND r.deleted_at IS NULL AND pl.amount_krw>0 AND
+              (s.kind IN ('INSTITUTION','STIPEND') OR
+               (s.kind='NATIONAL' AND p.kind='NATIONAL' AND p.pooling=1 AND p.deleted_at IS NULL))""",(v['id'],)):
+                title={'NATIONAL':'풀링제','INSTITUTION':'기관계정','STIPEND':'스타이펜드'}[row['kind']]
+                key=(row['name'],row['id'],row['project'] or '',row['pid'] or 0)
+                groups[title].setdefault(key,[0]*len(months))[i]+=row['amount']
+    book=Workbook()
+    book.remove(book.active)
+    for title,color in zip(groups,['185778','167567','594B92']):
+        sheet=book.create_sheet(title)
+        sheet.sheet_properties.tabColor=color
+        pool=title=='풀링제'
+        labels=['연구원']+(['과제명'] if pool else [])
+        headers=labels+[f'{mo}월' for mo in months]+['합계']
+        n=len(headers)
+        sheet.sheet_view.showGridLines=False
+        sheet.merge_cells(start_row=1,start_column=1,end_row=1,end_column=n)
+        sheet['A1']=f'{year}년 {start}~{end}월   |   {title} 신청 내역    (저장된 지급 편성액 · 원)'
+        sheet['A1'].font=Font(size=14,bold=True,color=color)
+        sheet.row_dimensions[1].height=34
+        sheet.append(headers)
+        for cell in sheet[2]:
+            cell.fill=PatternFill('solid',fgColor=color)
+            cell.font=Font(color='FFFFFF',bold=True)
+            cell.alignment=Alignment(horizontal='center')
+        sheet.row_dimensions[2].height=24
+        totals=[0]*len(months)
+        for (name,rid,project,pid),values in sorted(groups[title].items()):
+            sheet.append([name]+([project] if pool else [])+values+[sum(values)])
+            for cell in sheet[sheet.max_row][:len(labels)]:cell.data_type='s'
+            totals=[a+b for a,b in zip(totals,values)]
+        sheet.append(['전체 합계']+([''] if pool else [])+totals+[sum(totals)])
+        for line in sheet.iter_rows(min_row=3):
+            for cell in line:
+                strong=cell.row==sheet.max_row or cell.column==n
+                cell.font=Font(bold=strong,color=color if strong else '20384D')
+                cell.fill=PatternFill('solid',fgColor='E2EFF3' if strong else ('F3F7FA' if cell.row%2 else 'FFFFFF'))
+                if cell.column>len(labels):cell.number_format='#,##0;[Red]-#,##0;"–"'
+                else:cell.alignment=Alignment(wrap_text=True,vertical='center')
+        for i in range(1,n+1):
+            sheet.column_dimensions[get_column_letter(i)].width=42 if pool and i==2 else 16
+        sheet.freeze_panes=get_column_letter(len(labels)+1)+'3'
+        sheet.sheet_properties.pageSetUpPr.fitToPage=True
+        sheet.page_setup.orientation='landscape'
+        sheet.page_setup.fitToWidth=1
+        sheet.page_setup.fitToHeight=0
+        sheet.print_title_rows='1:2'
+    out=io.BytesIO()
+    book.save(out)
+    out.seek(0)
+    return StreamingResponse(out,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={'Content-Disposition':f'attachment; filename="FEM_applications_{year}_{start:02d}-{end:02d}.xlsx"','Cache-Control':'no-store'})
+
+
+
 @app.get('/api/stipend-allocations')
 def stipend_allocations(year:int=2027,u=Depends(current_user)):
     allowed(u,'ADMIN','APPROVER')
@@ -4716,17 +4880,20 @@ def stipend_allocations(year:int=2027,u=Depends(current_user)):
         months=[f'{year:04d}-{i:02d}' for i in range(1,13)]
         versions={m:best_version(c,m) for m in months}
         revisions={m:(v['edit_revision'] if v and v['status']=='DRAFT' else 0) for m,v in versions.items()}
+        amounts={m:support_month(c,m,v) for m,v in versions.items()}
         people=[]
         for r in rows(c,'SELECT * FROM researchers WHERE deleted_at IS NULL ORDER BY name'):
             cells=[]
             for m in months:
-                v=versions[m]
-                old=c.execute('SELECT amount_krw FROM plans WHERE version_id=? AND researcher_id=? AND source_id=?',
-                              (v['id'] if v else -1,r['id'],sid)).fetchone()
-                cells.append({'month':m,'amount_krw':old['amount_krw'] if old else None,
-                              'editable':m>=OPERATIONS_START_MONTH and researcher_is_active(r,m,c)})
-            if any(x['editable'] or x['amount_krw'] is not None for x in cells):
+                values=amounts[m].get(r['id'],{})
+                cells.append({'month':m,'amount_krw':values.get('STIPEND'),
+                              'editable':m>=OPERATIONS_START_MONTH and researcher_is_active(r,m,c),
+                              'manual_only':after_graduation(c,r,m),
+                              **support_cell(c,r,m,versions[m],values)})
+            if any(x['editable'] or x['institution'] or x['amount_krw'] is not None for x in cells):
                 people.append({'id':r['id'],'name':r['name'],'months':cells})
+            elif any(x['manual_only'] for x in cells):
+                people.append({'id':r['id'],'name':r['name'],'manual_only':True,'months':cells})
     return {'year':year,'source_id':sid,'revisions':revisions,'people':people}
 
 
@@ -4750,7 +4917,7 @@ def save_stipend_allocations(p:dict,u=Depends(current_user)):
             amount=None if item.get('amount_krw') is None else money(item['amount_krw'])
             m=operational_month(f'{year:04d}-{mo:02d}')
             r=one(c,'SELECT * FROM researchers WHERE id=? AND deleted_at IS NULL',(rid,))
-            if amount is not None and not researcher_is_active(r,m,c):
+            if amount is not None and not can_allocate(c,r,m):
                 raise HTTPException(422,f"{r['name']} · {m}: 인건비 대상 기간이 아닙니다.")
             v=best_version(c,m)
             if expected.get(m)!=(v['edit_revision'] if v and v['status']=='DRAFT' else 0):
@@ -4762,9 +4929,11 @@ def save_stipend_allocations(p:dict,u=Depends(current_user)):
                             WHERE month=? AND researcher_id=? AND source_id=?''',(m,rid,sid)).fetchone()[0]
             if paid and prev!=amount:
                 raise HTTPException(409,f"{r['name']} · {m}: 지급 확인 기록이 있는 월은 변경할 수 없습니다.")
-            if graduation_hold(r,m) and amount and (v is None or not c.execute('''SELECT 1 FROM adjustments
-                 WHERE version_id=? AND researcher_id=? AND graduation_exception=1 AND amount_krw>0''',(v['id'],rid)).fetchone()):
-                raise HTTPException(422,f"{r['name']} · {m}: 졸업 직전월·당월은 별도 예외 인건비 조정액을 먼저 등록해야 합니다.")
+            if p.get('apply_gap'):
+                values=support_month(c,m,v).get(rid,{})
+                cell=support_cell(c,r,m,v,values)
+                if cell['locked'] or cell['suggested'] is None or amount!=cell['suggested']:
+                    raise HTTPException(409,'대상 또는 부족액이 변경되었습니다. 다시 조회해 주세요.')
             checked[(rid,m)]=amount;before[f'{rid}/{m}']=prev
         for m in sorted({m for _,m in checked}):
             v=draft_version(c,m,u['id'])
@@ -4813,18 +4982,20 @@ def annual_salary_all_summary(year:int=2027,u=Depends(current_user)):
                               'gross_plan_krw':gross,'refund_completed_krw':completed})
             out.append({'researcher_id':r['researcher_id'],'name':r['name'],
                'graduation_month':r['graduation_month'],'is_graduated_now':r['is_graduated_now'],
+               'has_payroll_activity':bool(r.get('has_payroll_activity') or refund_total),
                'salary_total_krw':salary_total,'plan_total_krw':plan_total if has_plan else None,
                'refund_completed_krw':refund_total,'difference_krw':plan_total-salary_total if has_plan else None,'months':cells})
     return {'year':year,'current_month':korea_current_month(),'people':out}
 
 
 @app.get('/api/annual-salary/summary/export')
-def annual_salary_all_summary_export(year:int=2027,u=Depends(current_user)):
+def annual_salary_all_summary_export(year:int=2027,u=Depends(current_user),hide_graduated:bool=False):
     data=annual_salary_all_summary(year,u)
     wb=Workbook();ws=wb.active;ws.title=f'{year} 연간 상세'
     ws.append(['연구원','연간 결정인건비(원)','연간 순 지급편성(원)','연간 환수 완료(원)','차액(순편성-결정)']+
              [f'{i}월 {title}(원)' for i in range(1,13) for title in ('결정','순 편성','환수 완료')])
     for p in data['people']:
+        if not payroll_person_visible(p,data['current_month'],hide_graduated,hide_graduated):continue
         ws.append([p['name'],p['salary_total_krw'],p['plan_total_krw'],p['refund_completed_krw'],p['difference_krw']]+
                   [v for m in p['months'] for v in (m['salary_krw'],m['plan_krw'],m['refund_completed_krw'])])
     ws.freeze_panes='B2';ws.column_dimensions['A'].width=24
@@ -4954,6 +5125,8 @@ def readable_log(c,event):
         old_values={num(before[m]) for m in months if m in before}
         old=', '.join(sorted(old_values)) if old_values else '기존 금액 확인 불가'
         return f"{who} · {where} · {months[0]+' ~ '+months[-1] if months else '선택기간'}: {old} → 월 {num(d.get('amount_krw'))}"
+    if op=='allocation.merge':
+        return f"데이터 선택 병합 · {len(d.get('rows',[]))}건 · 백업 {d.get('backup','')}"
     if op=='allocation.stipend':
         parts=[]
         for x in (d.get('changes') or [])[:20]:
@@ -5145,3 +5318,371 @@ def delete_project_and_linked(pid:int,p:dict,u=Depends(current_user)):
             (UPLOAD_DIR/Path(file['storage_name']).name).unlink(missing_ok=True)
     return {'ok':True,'deleted':True,'backup_file':backup_name,'cleared':impact['affected'],
             'note':'삭제 전 DB·원본 백업이 서버의 project_delete_backups에 보관되었습니다.'}
+
+
+# Local payroll reconciliation. Only read named business fields, never run SQL from an upload.
+import tempfile
+import sys
+from contextlib import closing
+from collections import defaultdict
+from functools import partial
+
+_MERGE_LIMIT=64*1024*1024
+
+def merge_source(blob):
+    if blob.startswith(b'PK'):
+        with zipfile.ZipFile(io.BytesIO(blob)) as z:
+            entries=[i for i in z.infolist() if i.filename.replace('\\','/').split('/')[-1] in ('payroll.sqlite3','payroll_compare.sqlite3')]
+            if len(entries)!=1 or entries[0].file_size>_MERGE_LIMIT:
+                raise ValueError()
+            if any(i.filename.endswith(('payroll.sqlite3-wal','payroll.sqlite3-journal')) for i in z.infolist()):
+                raise ValueError()
+            blob=z.read(entries[0])
+    if not blob.startswith(b'SQLite format 3\0'):raise ValueError()
+    return blob
+
+
+def merge_index(c,export=None):
+    # Read through a fixed list. No user/account data, credentials, files or audit rows.
+    def read(table,cols,optional=False):
+        if table not in tables:
+            if optional:return []
+            raise ValueError(table)
+        if tables[table]!='table':raise ValueError(table)
+        items=rows(c,'SELECT '+cols+' FROM '+table+' ORDER BY rowid LIMIT 50001')
+        if len(items)>50000:raise ValueError()
+        if export is not None:
+            # Create a fresh projection; never copy login tables, deleted pages or user secrets.
+            keys=[d[0] for d in c.execute('SELECT '+cols+' FROM '+table+' LIMIT 0').description]
+            export.execute('CREATE TABLE '+table+' ('+','.join(keys)+')')
+            export.executemany('INSERT INTO '+table+' VALUES ('+','.join('?' for k in keys)+')',
+                               [tuple(item[k] for k in keys) for item in items])
+        return items
+    tables={x[1]:x[2] for x in c.execute('PRAGMA table_list') if x[0]=='main'}
+    people=read('researchers','id,name,created_at,deleted_at,department,degree,admission_date,official_program,graduation_month,payroll_start,payroll_end,internship_start,manual_graduated,archived,admission_profile_pending')
+    pool='pooling' if any(col[1]=='pooling' for col in c.execute('PRAGMA table_info(projects)')) else "(kind='NATIONAL') AS pooling"
+    projects=read('projects','id,name,created_at,deleted_at,sponsor,kind,start_date,end_date,status,note,requires_assignment,'+pool)
+    sources=read('sources','id,name,project_id,kind')
+    versions={}
+    rank={'DRAFT':4,'SUBMITTED':3,'APPROVED':2,'SUPERSEDED':1}
+    for v in read('month_versions','id,month,revision,status,edit_revision'):
+        m=v['month']
+        if v['status'] not in rank or m<OPERATIONS_START_MONTH:continue
+        prev=versions.get(m)
+        if not prev or (rank[v['status']],v['revision'])>(rank[prev['status']],prev['revision']):versions[m]=v
+    byid={v['id']:m for m,v in versions.items()}
+    plans=[dict(p,month=byid[p['version_id']]) for p in read('plans','version_id,researcher_id,source_id,amount_krw') if p['version_id'] in byid]
+    adjustments=[dict(p,month=byid[p['version_id']]) for p in read('adjustments','id,version_id,researcher_id,category,amount_krw,reason,graduation_exception') if p['version_id'] in byid]
+    return dict(people=people,projects=projects,sources=sources,versions=versions,plans=plans,adjustments=adjustments,
+      carry=read('carryforward_2026_final','researcher_id,shortfall_krw,note'),
+      bases=read('researcher_base_settings','researcher_id,kind,start_month,end_month,amount_krw,note'),
+      tracks=read('track_changes','id,researcher_id,from_month,to_track,action,status,reason'),
+      periods=read('researcher_academic_periods','researcher_id,program_type,stage,start_month,end_month,graduation_month,admission_date'),
+      roles=read('assignments','researcher_id,project_id,role,start_month,end_month,note'),
+      refunds=read('payroll_refunds','id,researcher_id,source_id,month,amount_krw,note,status,request_key',True))
+
+
+def merge_read(blob):
+    try:
+        raw=merge_source(blob)
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/'incoming.sqlite3'
+            path.write_bytes(raw)
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True)) as src:
+                src.row_factory=sqlite3.Row
+                src.execute('PRAGMA trusted_schema=OFF')
+                src.execute('PRAGMA query_only=ON')
+                budget=iter(range(20000))
+                src.set_progress_handler(lambda:next(budget,None) is None,1000)
+                if any(x[2]=='virtual' for x in src.execute('PRAGMA table_list')):raise ValueError()
+                if src.execute('PRAGMA quick_check(1)').fetchone()[0]!='ok':raise ValueError()
+                result=merge_index(src)
+                json.dumps(result,allow_nan=False)
+                return result
+    except Exception:
+        raise HTTPException(422,'비교 파일을 읽을 수 없습니다. FEM LAB PAYROLL에서 만든 백업 ZIP 또는 단일 payroll.sqlite3를 선택하세요.')
+
+
+def merge_won(n):
+    return '미입력' if n is None else f'{n:,}원'
+
+
+def merge_changes(c,b,u):
+    a=merge_index(c)
+    changes=[]
+    keep='기준 유지'
+    def diff(group,person,month,label,old,new,fn=None,why=''):
+        if old==new:return
+        changes.append((dict(id=len(changes),group=group,person=person,month=month,label=label,
+            old=old,new=new,blocked=why or ('' if fn else keep)),fn))
+    def groupby(items,field):
+        d=defaultdict(list)
+        for item in items:d[item[field]].append(item)
+        return d
+    def fields(x,keys):return {k:x[k] for k in keys}
+    def describe(x,labels):
+        def display(k,v):
+            if k not in ('degree','official_program','kind','status','pooling','requires_assignment'):return v or '—'
+            if k in ('pooling','requires_assignment'):return '적용' if v else '해제'
+            return {'MASTER':'석사','DOCTOR':'박사','INTEGRATED':'석박통합','PLANNED':'계획','ACTIVE':'진행 중',
+                    'COMPLETED':'완료','NATIONAL':'국가과제','COMPANY':'기업과제','OTHER':'기타'}.get(v,v or '—')
+        return ' · '.join(f'{label} {display(k,x[k])}' for k,label in labels.items())
+    persons={};projects={};sources={}
+    names={p['id']:p['name'] for p in a['people']}
+    projects_a={p['id']:p for p in a['projects']}
+    sources_a={p['id']:p for p in a['sources']}
+    profile=dict(name='이름',department='학과',degree='학위',official_program='과정',admission_date='입학일',
+                 graduation_month='졸업월',payroll_start='급여 시작',payroll_end='급여 종료',internship_start='인턴 시작')
+    master=dict(name='과제명',sponsor='기관',kind='구분',start_date='시작',end_date='종료',status='상태',requires_assignment='배정',pooling='풀링제',note='비고')
+    for table,mapping,title,labels in [('people',persons,'연구원',profile),('projects',projects,'과제',master)]:
+        local=groupby(a[table],'name');remote=groupby(b[table],'name')
+        byid={r['id']:r for r in a[table]}
+        for r in b[table]:
+            if r['deleted_at']:continue
+            name=r['name']
+            same=byid.get(r['id'])
+            shared=same and same['created_at']==r['created_at'] and r['created_at']
+            matches=local[name]
+            item=same if shared else (matches[0] if len(matches)==1 else None)
+            if item is None and not matches and len(remote[name])==1:
+                if table=='projects':
+                    action=partial(add_project,fields(r,master),u)
+                    details=describe(r,master)
+                else:
+                    tracks=[t for t in b['tracks'] if t['researcher_id']==r['id'] and t['status']=='APPROVED']
+                    track=tracks[0]['to_track'] if tracks else 'MASTER'
+                    action=partial(add_researcher,dict(fields(r,profile),track=track),u) if not r['admission_profile_pending'] else None
+                    details=describe(r,profile)+' · 최초 트랙 '+track
+                diff(title,name,'','신규 등록 후 다시 비교','미등록',details,action,'' if action else '입학 정보 확인 필요')
+                continue
+            identity='admission_date' if table=='people' else 'sponsor'
+            if (not item or item['deleted_at'] or item['id'] in mapping.values() or
+                (not shared and (len(remote[name])!=1 or not r[identity] or item[identity]!=r[identity])) or
+                (shared and name!=item['name'] and (matches or not r[identity] or r[identity]!=item[identity] or table=='people'))):
+                diff(title,name,'','연결 확인','자동 연결 불가','비교 파일에 존재',None,'중복·삭제 또는 식별 정보 불일치')
+                continue
+            rid=item['id']
+            mapping[r['id']]=rid
+            changed={k:label for k,label in labels.items() if r[k]!=item[k]}
+            if changed:
+                fn=edit_researcher if table=='people' else change_project
+                # Keep dependent date pairs together; unrelated edits stay independently selectable.
+                bundles=(('admission_date','official_program','degree','internship_start'),('payroll_start','payroll_end')) if table=='people' else (('kind','pooling'),('start_date','end_date','status'))
+                for keys in (*bundles,*[(k,) for k in changed]):
+                    subset={k:changed.pop(k) for k in keys if k in changed}
+                    if not subset:continue
+                    diff(title,item['name'],'',' · '.join(subset.values()),describe(item,subset),describe(r,subset),partial(fn,rid,fields(r,subset),u))
+            if table=='people' and item['manual_graduated']!=r['manual_graduated']:
+                diff(title,name,'','졸업 처리', '졸업' if item['manual_graduated'] else '일반','졸업' if r['manual_graduated'] else '일반',
+                     partial(mark_researcher_graduated,rid,{'graduated':bool(r['manual_graduated'])},u))
+        for r in a[table]:
+            if not r['deleted_at'] and r['id'] not in mapping.values():
+                diff(title,r['name'],'','기준에만 존재','등록됨','연결 항목 없음')
+    for s in b['sources']:
+        if s['project_id'] and s['project_id'] not in projects:continue
+        found=[x for x in a['sources'] if (s['project_id'] and x['project_id']==projects[s['project_id']]) or
+            (not s['project_id'] and not x['project_id'] and x['kind']==s['kind'])]
+        if len(found)==1:sources[s['id']]=found[0]['id']
+    def pairs(table,keys):
+        def idx(data,incoming):
+            d={}
+            for x in data[table]:
+                if table=='tracks' and x['status']!='APPROVED':continue
+                row=x.copy()
+                if incoming:
+                    for k,mapping in [('researcher_id',persons),('source_id',sources),('project_id',projects)]:
+                        if k in row:row[k]=mapping.get(row[k])
+                key=tuple(row[k] for k in keys)
+                if None in key:continue
+                if key in d:raise HTTPException(422,'중복된 항목이 있어 자동 비교할 수 없습니다.')
+                d[key]=row
+            return d
+        left=idx(a,False);right=idx(b,True)
+        for key in sorted(left.keys()|right.keys()):
+            yield key,left.get(key),right.get(key)
+    for (rid,),x,y in pairs('carry',['researcher_id']):
+        if not y and rid not in persons.values():continue
+        def carry(rid=rid,y=y):
+            money(y['shortfall_krw'],True)
+            c.execute("""INSERT INTO carryforward_2026_final(researcher_id,shortfall_krw,note,entered_by)
+                VALUES(?,?,?,?) ON CONFLICT(researcher_id) DO UPDATE SET shortfall_krw=excluded.shortfall_krw,
+                updated_at=CURRENT_TIMESTAMP,entered_by=excluded.entered_by""",(rid,y['shortfall_krw'],str(y['note'] or '')[:500],u['id']))
+        diff('이월금',names[rid],'2027','2026년 최종 차액',merge_won(x and x['shortfall_krw']),merge_won(y and y['shortfall_krw']),carry if y else None)
+    for (rid,kind,m),x,y in pairs('bases',['researcher_id','kind','start_month']):
+        def show(t):return (merge_won(t['amount_krw'])+' · '+(t['end_month'] or '계속')+' '+(t['note'] or '')) if t else '없음'
+        diff('개인 기본급',names[rid],m,kind,show(x),show(y),partial(save_base_setting,rid,y,u) if y else None)
+    for (rid,m),x,y in pairs('tracks',['researcher_id','from_month']):
+        if (x and x['status']!='APPROVED') or (y and y['status']!='APPROVED'):continue
+        def show(t):return t['to_track']+' · '+t['action'] if t else '없음'
+        fn=partial(request_track,rid,y,u) if y and not x and m>=OPERATIONS_START_MONTH else None
+        diff('트랙',names[rid],m,'적용 이력',show(x),show(y),fn,'기존 이력은 연구원 메뉴에서 확인' if y and not fn else '')
+    for (pid,rid),x,y in merge_roles(a,b,persons,projects):
+        def show(t):return ' / '.join(f"{v['start_month']}~{v['end_month']} {v['role']} {v['note'] or ''}" for v in t) or '없음'
+        diff('참여 인력',names[rid],'전체 기간',projects_a[pid]['name'],show(x),show(y),partial(merge_set_roles,c,pid,rid,y,u) if y else None)
+    def locked(m):
+        v=a['versions'].get(m)
+        return '마감·제출 월' if v and v['status']!='DRAFT' else ''
+    def revision(m):
+        v=best_version(c,m)
+        return v['edit_revision'] if v else 0
+    for (rid,m),x,y in pairs_for_adjustments(a,b,persons):
+        def show(t):return ' / '.join(f"{p['category']} {merge_won(p['amount_krw'])} ({p['reason']})" for p in t) or '없음'
+        def adjust(rid=rid,m=m,x=x,y=y):
+            for item in x:del_adjustment(item['id'],u)
+            for item in sorted(y,key=lambda t:-t['amount_krw']):
+                add_adjustment(m,dict(item,researcher_id=rid,expected_edit_revision=revision(m)),u)
+        diff('결정액 조정',names[rid],m,'해당 월 조정 내역 전체 교체',show(x),show(y),adjust if y else None,locked(m))
+    for (rid,m,sid),x,y in pairs('plans',['researcher_id','month','source_id']):
+        src=sources_a[sid]
+        why=locked(m)
+        if c.execute('SELECT 1 FROM payment_confirmations WHERE researcher_id=? AND month=? AND source_id=? AND amount_krw>0',(rid,m,sid)).fetchone() or (src['project_id'] and c.execute(
+            "SELECT 1 FROM irim_current_monthly WHERE researcher_id=? AND project_id=? AND month=? AND (paid_krw>0 OR payment_status='지급')",(rid,src['project_id'],m)).fetchone()):why='지급 확인 완료'
+        if c.execute("SELECT 1 FROM payroll_refund_entries WHERE researcher_id=? AND month=? AND source_id=? AND status='COMPLETED'",(rid,m,sid)).fetchone():why='환수 완료 내역 있음'
+        def plan(rid=rid,m=m,sid=sid,y=y):
+            set_plan(m,dict(researcher_id=rid,source_id=sid,amount_krw=money(y['amount_krw']),expected_edit_revision=revision(m)),u)
+        diff('지급 편성',names[rid],m,src['name'],merge_won(x and x['amount_krw']),merge_won(y and y['amount_krw']),plan if y else None,why)
+    for (key,),x,y in pairs('refunds',['request_key']):
+        p=y or x
+        def show(t):return (merge_won(t['amount_krw'])+(' · 완료' if t['status']=='COMPLETED' else ' · 진행 중')+' '+(t['note'] or '')) if t else '없음'
+        def refund(x=x,y=y):
+            entry=x or create_payroll_refund(y,u)
+            if entry['status']!=y['status']:
+                set_payroll_refund_status(entry['id'],dict(expected_status=entry['status'],status=y['status']),u)
+        why=''
+        if x and y and any(x[k]!=y[k] for k in ('researcher_id','month','source_id','amount_krw','note')):why='환수 식별자 충돌'
+        if not x and any(all(t[k]==y[k] for k in ('researcher_id','source_id','month','amount_krw')) for t in a['refunds']):why='동일 금액 환수 중복 확인'
+        diff('환수',names[p['researcher_id']],p['month'],sources_a[p['source_id']]['name'],show(x),show(y),refund if y else None,why)
+    return changes
+
+
+def merge_roles(a,b,persons,projects):
+    def index(data,src):
+        d=defaultdict(list)
+        for t in data['roles']:
+            p,r=t['project_id'],t['researcher_id']
+            if src:
+                if p not in projects or r not in persons:continue
+                p,r=projects[p],persons[r]
+            d[p,r].append(t)
+        return d
+    left=index(a,False);right=index(b,True)
+    for key in sorted(left.keys()|right.keys()):
+        yield key,*[sorted(t[key],key=lambda x:x['start_month']) for t in (left,right)]
+
+
+def merge_set_roles(c,pid,rid,items,u):
+    c.execute('DELETE FROM assignments WHERE project_id=? AND researcher_id=?',(pid,rid))
+    for t in items:
+        if t['role']=='LEAD' and c.execute("""SELECT 1 FROM assignments WHERE project_id=? AND role='LEAD'
+                AND start_month<=? AND end_month>=?""",(pid,t['end_month'],t['start_month'])).fetchone():
+            raise HTTPException(409,'기존 실무책임자와 기간이 겹칩니다. 과제 메뉴에서 확인하세요.')
+        add_assignment(pid,dict(t,researcher_id=rid),u)
+
+
+def pairs_for_adjustments(a,b,persons):
+    def index(data,src):
+        d=defaultdict(list)
+        for t in data['adjustments']:
+            rid=t['researcher_id']
+            if src:
+                if rid not in persons:continue
+                rid=persons[rid]
+            d[rid,t['month']].append(dict(t,category='GRADUATION_EXCEPTION' if t['graduation_exception'] else t['category']))
+        return d
+    left=index(a,False);right=index(b,True)
+    for key in sorted(left.keys()|right.keys()):
+        yield key,*[sorted(t[key],key=lambda x:(x['category'],x['reason'],x['amount_krw'])) for t in (left,right)]
+
+
+def merge_backup(c,drive_copy):
+    stamp=datetime.now(KOREA_TZ).strftime('%Y%m%d_%H%M%S')
+    name=f'payroll_before_merge_{stamp}_{secrets.token_hex(4)}.zip'
+    if sys.platform=='emscripten':
+        # The Drive adapter must acknowledge the persistent copy before entering this transaction.
+        if re.fullmatch(r'payroll_before_merge_[0-9_]+[a-f0-9]+\.zip',drive_copy):return 'Google Drive / '+drive_copy
+        raise HTTPException(409,'웹 버전의 백업 모듈을 먼저 업데이트하세요.')
+    try:
+        target=write_backup(backup_dir(c)/name)
+        with zipfile.ZipFile(target) as z:
+            if z.testzip() or z.getinfo('data/payroll.sqlite3').file_size==0:raise ValueError()
+        return str(target)
+    except Exception:
+        raise HTTPException(409,'병합 전 백업을 만들거나 검증할 수 없습니다. 백업 경로와 여유 공간을 확인하세요. 변경 사항은 저장되지 않았습니다.')
+
+
+def merge_process(blob,u,selected=None,token='',drive_copy=''):
+    professor_only(u)
+    if len(blob)>_MERGE_LIMIT:raise HTTPException(413,'64MB 이하의 백업이나 DB를 선택하세요.')
+    incoming=merge_read(blob)
+    applying=selected is not None
+    with db(write=applying) as c:
+        if not applying:c.execute('BEGIN')
+        try:
+            changes=merge_changes(c,incoming,u)
+            visible=[x for x,fn in changes]
+            signature=hashlib.sha256(blob)
+            signature.update(json.dumps(visible,sort_keys=True).encode())
+            # Include target state so stale previews cannot be replayed after another session writes.
+            signature.update(json.dumps(merge_index(c),sort_keys=True).encode())
+            signature.update(str(c.execute('SELECT MAX(id) FROM audit_log').fetchone()[0]).encode())
+            digest=signature.hexdigest()
+        except (TypeError,ValueError,KeyError,OverflowError):
+            raise HTTPException(422,'항목 형식이 올바르지 않습니다. 원본 프로그램의 백업인지 확인하세요.')
+        if not applying:return dict(rows=visible,token=digest)
+        if not token or digest!=token:raise HTTPException(409,'비교 후 데이터가 변경되었습니다. 다시 비교하세요.')
+        if not isinstance(selected,list) or not selected or any(type(i)!=int or not 0<=i<len(changes) or visible[i]['blocked'] for i in selected) or len(set(selected))!=len(selected):
+            raise HTTPException(422,'선택 항목이 유효하지 않습니다. 다시 비교하세요.')
+        backup=merge_backup(c,drive_copy)
+        handle=_MERGE_DB.set(c)
+        try:
+            touched=set()
+            for i in sorted(selected):
+                row,fn=changes[i]
+                try:fn()
+                except HTTPException as err:
+                    raise HTTPException(409,f"{row['person']} · {row['label']} · {err.detail} 전체 변경을 취소했습니다.")
+                if row['group']=='지급 편성':touched.add(row['month'])
+            for month in touched:
+                for p in combined_view(c,month,best_version(c,month)):
+                    if p['national_krw']>p['national_limit_krw'] and any(visible[i]['person']==p['name'] and visible[i]['month']==month for i in selected):
+                        raise HTTPException(409,f"{month} {p['name']} 국가과제 한도 초과로 전체 변경을 취소했습니다.")
+            if c.execute('PRAGMA foreign_key_check').fetchone():raise HTTPException(409,'연결된 데이터 검증에 실패했습니다.')
+            audit(c,u['id'],'allocation.merge',len(selected),dict(backup=Path(backup).name,rows=[visible[i] for i in selected]))
+        except (sqlite3.Error,ValueError,TypeError,KeyError,OverflowError):
+            raise HTTPException(409,'선택한 항목을 저장할 수 없어 전체 변경을 취소했습니다. 연결 정보와 입력값을 확인하세요.')
+        finally:_MERGE_DB.reset(handle)
+    return dict(count=len(selected),backup=backup)
+
+
+@app.post('/api/merge/preview')
+def merge_preview(file:UploadFile=File(...),u=Depends(current_user)):
+    professor_only(u)
+    return merge_process(file.file.read(_MERGE_LIMIT+1),u)
+
+
+@app.post('/api/merge/apply')
+def merge_apply(request:Request,file:UploadFile=File(...),token:str=Form(...),selected:str=Form(...),u=Depends(current_user)):
+    professor_only(u)
+    try:ids=json.loads(selected)
+    except ValueError:raise HTTPException(422,'선택 항목을 확인하세요.')
+    if not isinstance(ids,list):raise HTTPException(422,'체크한 항목이 없습니다.')
+    return merge_process(file.file.read(_MERGE_LIMIT+1),u,ids,token,request.headers.get('X-Merge-Backup',''))
+
+
+
+@app.get('/api/merge/export')
+def merge_export(u=Depends(current_user)):
+    professor_only(u)
+    buf=io.BytesIO()
+    with tempfile.TemporaryDirectory() as td:
+        path=Path(td)/'payroll_compare.sqlite3'
+        with db() as c,closing(sqlite3.connect(path)) as dest:
+            c.execute('BEGIN')
+            merge_index(c,dest)
+            dest.commit()
+        with zipfile.ZipFile(buf,'w',compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.write(path,path.name)
+    buf.seek(0)
+    return StreamingResponse(buf,media_type='application/zip',headers={
+        'Content-Disposition':f'attachment; filename="FEM_compare_{datetime.now(KOREA_TZ):%Y%m%d_%H%M%S}.zip"',
+        'Cache-Control':'no-store'})
