@@ -3882,9 +3882,15 @@ def annual_salary_rows(c,year):
     # Only count the current version of each month, never superseded plans.
     versions={m:best_version(c,m) for m in (f'{year:04d}-{mo:02d}' for mo in range(1,13)) if m>=OPERATIONS_START_MONTH}
     funded=set()
-    for version in versions.values():
-        if version:
-            funded.update(x[0] for x in c.execute('SELECT DISTINCT researcher_id FROM plans WHERE version_id=? AND amount_krw<>0',(version['id'],)))
+    allocations={}
+    for month,version in versions.items():
+        if not version: continue
+        for item in rows(c,'''SELECT pl.researcher_id,pl.source_id,s.kind,s.name,pl.amount_krw
+                FROM plans pl JOIN sources s ON s.id=pl.source_id
+                WHERE pl.version_id=? AND pl.amount_krw<>0 ORDER BY s.kind,s.id''',(version['id'],)):
+            rid=item.pop('researcher_id')
+            funded.add(rid)
+            allocations.setdefault((rid,month),[]).append(item)
     persons=rows(c,'SELECT * FROM researchers ORDER BY id')
     report=[]
     for r in persons:
@@ -3914,6 +3920,8 @@ def annual_salary_rows(c,year):
                 else:
                     cells.append({'month':m,'amount_krw':d['salary_krw'] if d else None,'source':'CALCULATED' if d else 'OUTSIDE',
                                   'parts':salary_parts(d,d['salary_krw'] if d else None)})
+        for cell in cells:
+            cell['allocations']=allocations.get((r['id'],cell['month']),[])
         # A cell with the numeric value 0 is a genuine monthly salary record;
         # it must never be mistaken for the absence of a record (None / "—").
         # A graduated researcher is omitted only when all 12 months are blank.

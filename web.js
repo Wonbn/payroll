@@ -1,5 +1,10 @@
 // Runs the payroll program in this browser and keeps its data in the signed-in user's own Google Drive.
 import {CLIENT_ID,ALLOWED_EMAILS_SHA256} from './config.js?v=4';
+const preview=new URLSearchParams(location.search).get('preview')==='first';
+if(preview){
+  document.title='첫 로그인 미리보기 · FEM LAB PAYROLL';
+  document.getElementById('gate-text').textContent='첫 로그인 미리보기 · 계정만 확인합니다. 내 드라이브의 파일은 열거나 변경하지 않습니다.';
+}
 const API='https://www.googleapis.com';
 const SCOPE='https://www.googleapis.com/auth/drive.file';   // only files this program created
 const FILE='payroll_data.zip',FOLDER='FEM LAB PAYROLL';
@@ -13,6 +18,8 @@ const sha256=async text=>[...new Uint8Array(await crypto.subtle.digest('SHA-256'
 function forget(){initial=null;token=null;sessionStorage.removeItem('payroll_token');}
 
 async function drive(path,opts={}){
+  if(preview && (path!=='/drive/v3/about?fields=user(emailAddress)' || (opts.method||'GET')!=='GET'))
+    throw new Error('미리보기에서는 드라이브 파일에 접근할 수 없습니다.');
   const r=await nativeFetch(API+path,{cache:'no-store',...opts,headers:{Authorization:`Bearer ${token?.value}`,...opts.headers}});
   if(r.status===401){forget();throw new Error('구글 로그인이 만료되었습니다. 다시 로그인해 주세요.');}
   if(!r.ok)throw new Error(`구글 드라이브 요청이 실패했습니다. (${r.status}) 잠시 후 다시 시도해 주세요.`);
@@ -97,8 +104,9 @@ const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:
 
 async function run(request){
   const url=new URL(request.url),body=new Uint8Array(await request.arrayBuffer()),writes=!['GET','HEAD'].includes(request.method);
-  if(writes)try{await renewLogin();}catch(err){return json({detail:err.message},409);}
+  if(writes&&!preview)try{await renewLogin();}catch(err){return json({detail:err.message},409);}
   if(url.pathname==='/api/merge/apply'&&writes){
+    if(preview)return json({detail:'미리보기에서는 비교만 가능하며 드라이브 병합은 실행하지 않습니다.'},409);
     try{
       const state=await (await drive(`/drive/v3/files/${file}?fields=headRevisionId,trashed`)).json();
       if(state.trashed||state.headRevisionId!==revision)throw new Error('기준 파일이 바뀌었습니다. 새로고침 후 다시 비교하세요.');
@@ -111,7 +119,7 @@ async function run(request){
   }
   const proxy=await py.globals.get('handle')(request.method,url.pathname,url.search.slice(1),[...request.headers],body);
   const [status,headers,data,changed]=proxy.toJs({create_proxies:false});proxy.destroy();
-  if(changed&&writes){
+  if(changed&&writes&&!preview){
     const packed=py.globals.get('pack')(),bytes=packed.toJs();packed.destroy();
     try{await writeData(bytes);}
     catch(err){   // screen and storage must agree
@@ -200,7 +208,7 @@ async function bootPython(bytes,inspect=false){
 async function text(path){const r=await nativeFetch(path,{cache:'no-cache'});if(!r.ok)throw new Error(`프로그램 파일을 받지 못했습니다. (${path})`);return r.text();}
 
 async function showProgram(){
-  window.payrollWeb={download,defaultFile,checkPrevious,checked(){
+  window.payrollWeb={preview,download,defaultFile,checkPrevious,checked(){
     try{localStorage.setItem('checked-default:'+file,'1');}catch{}
   }};window.fetch=localFetch;
   document.addEventListener('click',e=>{const a=e.target.closest?.('a[href^="/api/"]');if(a&&!e.defaultPrevented){e.preventDefault();download(a.getAttribute('href'));}});
@@ -208,6 +216,13 @@ async function showProgram(){
   const doc=new DOMParser().parseFromString((await text('app/static/index.html')).replaceAll('"/static/','"app/static/'),'text/html');
   doc.querySelectorAll('script').forEach(s=>s.remove());
   document.body.replaceChildren(...doc.body.childNodes);$('change-pin').classList.add('hidden');
+  if(preview){
+    const banner=document.createElement('div');
+    banner.className='first-preview';
+    banner.textContent='첫 로그인 미리보기 · 드라이브 저장 안 함 · 새로고침 시 초기화';
+    document.querySelector('.topbar-left').append(banner);
+    document.querySelector('.brand-copy span').textContent='미리보기 · 임시 데이터';
+  }
   const script=document.createElement('script');script.src=`app/static/app.js?t=${Date.now()}`;document.body.append(script);
 }
 
@@ -223,6 +238,11 @@ async function attempt(work){
 async function open(){
   step('구글 드라이브에서 데이터를 확인하고 있습니다…');
   await verifyAccount();
+  if(preview){
+    step('첫 로그인 미리보기용 기본 데이터를 준비하고 있습니다…');
+    await bootPython(await readInitial());
+    return showProgram();
+  }
   const found=await findData();
   if(!found){
     step('처음 사용할 기본 데이터를 준비하고 있습니다…');

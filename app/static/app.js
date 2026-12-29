@@ -1414,10 +1414,10 @@
             <small class="annual-total-reading">(${wonInKoreanUnits(visibleTotal)})</small></div></div>
       </div>
       <div class="payroll-display-toolbar"><div class="payroll-table-controls">${payrollGraduationFilter()}</div>
-        <div class="annual-unit-note">월별 단위 만원 · — 자료 없음</div></div>
+        <div class="annual-unit-note">이름을 누르면 결정 내역과 지급 편성이 펼쳐집니다 · 월별 단위 만원 · — 자료 없음</div></div>
       <div class="table-wrap annual-grid"><table><thead><tr><th class="annual-name">연구원</th>
         ${Array.from({length:12},(_,i)=>`<th>${i+1}월</th>`).join('')}<th class="annual-sum">총합</th></tr></thead>
-        <tbody id="annual-grid-body">${rows.map(r=>`<tr><td class="annual-name"><button type="button" class="annual-person-toggle" data-annual-parts="${r.researcher_id}" aria-expanded="false" aria-label="${esc(r.name)} 항목별 결정인건비 펼치기">${esc(r.name)}</button>${r.graduation_month?`<small>${esc(r.graduation_month)} 졸업</small>`:''}</td>
+        <tbody id="annual-grid-body">${rows.map(r=>`<tr><td class="annual-name"><button type="button" class="annual-person-toggle" data-annual-parts="${r.researcher_id}" aria-expanded="false" aria-label="${esc(r.name)} 결정인건비 및 지급 편성 펼치기">${esc(r.name)}</button>${r.graduation_month?`<small>${esc(r.graduation_month)} 졸업</small>`:''}</td>
           ${r.months.map(cell=>`<td class="annual-money ${cell.source==='IMPORTED'?'historical':''} ${cell.source==='ERROR'?'calculation-error':''}" title="${esc(cell.error||cell.month+' · '+(cell.amount_krw===null?'자료 없음':money(cell.amount_krw)))}">${cell.source==='ERROR'?'확인':inManwon(cell.amount_krw,4)}</td>`).join('')}
           <td class="annual-sum">${wonInKoreanUnits(r.total_krw,{spaced:true})}</td></tr>`).join('')}
           <tr class="annual-total"><th class="annual-name">월별 합계</th>${monthTotals.map(v=>`<th>${inManwon(v,4)}</th>`).join('')}<th class="annual-sum">${wonInKoreanUnits(visibleTotal,{spaced:true})}</th></tr>
@@ -1438,12 +1438,22 @@
       if(opened)return;
       const person=rows.find(r=>String(r.researcher_id)===id);
       const labels=[...new Set(person.months.flatMap(cell=>(cell.parts||[]).map(p=>p.label)))];
-      const html=labels.map(label=>{
-        const values=person.months.map(cell=>(cell.parts||[]).filter(p=>p.label===label).reduce((t,p)=>t+p.amount_krw,0)||null);
-        return `<tr class="annual-part-row" data-parts-of="${id}"><td class="annual-name annual-part-label" title="${esc(label)}">${esc(label)}</td>
-          ${values.map(v=>`<td class="annual-money">${inManwon(v,4)}</td>`).join('')}
-          <td class="annual-sum">${wonInKoreanUnits(values.reduce((t,v)=>t+(v||0),0),{spaced:true})}</td></tr>`;
-      }).join('')||`<tr class="annual-part-row" data-parts-of="${id}"><td class="annual-name annual-part-label" colspan="14">항목별 자료가 없습니다.</td></tr>`;
+      const detailRow=(label,values,kind='',showWon=false)=>{
+        const total=values.reduce((t,v)=>t+(v??0),0);
+        return `<tr class="annual-part-row ${kind}" data-parts-of="${id}"><td class="annual-name annual-part-label" title="${esc(label)}">${esc(label)}</td>
+          ${values.map(v=>`<td class="annual-money" title="${v==null?'—':money(v)}">${showWon?money(v):inManwon(v,4)}</td>`).join('')}
+          <td class="annual-sum">${showWon?money(total):wonInKoreanUnits(total,{spaced:true})}</td></tr>`;
+      };
+      const decision=labels.map(label=>detailRow(label,person.months.map(cell=>
+        (cell.parts||[]).filter(p=>p.label===label).reduce((t,p)=>t+p.amount_krw,0)||null))).join('');
+      const byMonth=person.months.map(cell=>cell.allocations||[]);
+      const sources=new Map(byMonth.flat().map(s=>[s.source_id,s]));
+      const names={BK:'BK 장학금',INSTITUTION:'기관계정',STIPEND:'스타이펜드'};
+      const funding=sources.size?detailRow('지급 편성 합계 · 환수 전',byMonth.map(items=>
+        items.length?items.reduce((sum,x)=>sum+x.amount_krw,0):null),'funding-total')+
+        [...sources.values()].map(s=>detailRow(names[s.kind]||s.name,byMonth.map(items=>
+          items.find(x=>x.source_id===s.source_id)?.amount_krw??null),'funding-item',s.kind==='STIPEND')).join(''):'';
+      const html=decision+funding||`<tr class="annual-part-row" data-parts-of="${id}"><td class="annual-name annual-part-label" colspan="14">결정 세부 항목과 지급 편성 내역이 없습니다.</td></tr>`;
       button.closest('tr').insertAdjacentHTML('afterend',html);
     };
     const form=$('legacy-salary-import');if(form)form.onsubmit=async e=>{
@@ -2428,7 +2438,8 @@
           const available=shown.filter(x=>!x.blocked),n=available.filter(x=>selected.has(x.id)).length;
           all.checked=n>0&&n===available.length;all.indeterminate=n>0&&n<available.length;all.disabled=!available.length;
           $('merge-count').textContent=`표시 ${shown.length}건 · 선택 ${selected.size}건`+(selected.size>n?` (검색 밖 ${selected.size-n}건)`:'');
-          save.disabled=!selected.size;
+          save.disabled=!selected.size||!!window.payrollWeb?.preview;
+          if(window.payrollWeb?.preview)save.textContent='미리보기 · 비교만 가능';
         }
         function draw(){
           const kind=$('merge-kind').value,query=$('merge-search').value.trim().toLowerCase();

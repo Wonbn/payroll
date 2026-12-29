@@ -1234,3 +1234,9 @@ button,.panel button{font-size:14px;line-height:1.35;}
 .merge-panel details{margin-top:12px;color:#52677c;font-size:14px}
 .merge-panel summary{cursor:pointer;font-weight:700}
 #merge-save{margin-left:auto}
+
+.first-preview{background:#fff1cf;color:#7c4300;font-weight:750;font-size:13px;line-height:1.4;padding:6px 10px;border-radius:7px}
+.annual-grid .annual-part-row.funding-total td{background:#d9f0ee;color:#115a5c;font-weight:800;border-top:1px solid #b6dbd9}
+.annual-grid .annual-part-row.funding-total .annual-part-label{padding-left:16px}
+.annual-grid .annual-part-row.funding-item td{background:#effaf8;color:#195f5b}
+@media(max-width:900px){.first-preview{position:fixed;bottom:8px;left:8px;right:8px;text-align:center;z-index:80;pointer-events:none}}
