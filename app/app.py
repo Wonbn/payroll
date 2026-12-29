@@ -1126,6 +1126,46 @@ def researcher_is_graduated(r, today_month: str | None = None) -> bool:
     return bool(('manual_graduated' in r.keys() and r['manual_graduated']) or (g and g<month))
 
 
+# Explicit cohort positions take precedence within a degree and admission month.
+# Use fingerprints so the public client does not contain the lab roster.
+_COHORT_POSITIONS = {
+    '2ac7e308e2a960931a6f8789406d2d24b388025580bbd1e210944336be2f5396': 0,
+    '870284711cac450962beef01fa2eb6e8009b17fe81b103604a7b59e15822c72e': 1,
+    '8664e800b42cd4fc5f57e6c37c925a73d6e045021e0fc722f4c3b0b14cd6ca39': 2,
+    'e466c1404730c56dec34ba0e29d38f25591a2874807c418e30911de2c5cf3f02': 3,
+    '7620885dfb06bfd5c08a60f40cd752cf9c13c98f1d2ff553b71fba5a9f64d0b1': 3,
+    'f366e3e416e51e966a2e1032a51b3025ca8b5c19545bfbd69689245328788aab': 4,
+    '0baf967b988843170fff59c230cb5d59bf9b952d09541b5e75425df7dbe576f9': 0,
+    '5d810b44766756dcda8c19c5b50c4fb5a2ffba4342556ff41c03f4c62f018e54': 1,
+    '110cfcb161750135bff414f3dc694f5825e5b1de1d2a059823142d8c29fcd4c2': 2,
+    '2f1e5f0886a9b512b162ae1ec9bec177421688972128cf7df12145b4e546b755': 3,
+    '8094802886d42f46ab9500089fc584f436c7c71a40c0f4bae6bc230779634395': 4,
+}
+
+
+def researcher_order(c):
+    today=korea_current_month()
+    profiles={}
+    for period in rows(c,'''SELECT researcher_id,stage,program_type,admission_date
+        FROM researcher_academic_periods WHERE start_month<=? ORDER BY start_month,id''',(today,)):
+        profiles[period['researcher_id']]=period
+    def key(r):
+        profile=profiles.get(r['id'],{})
+        degree=profile.get('stage') or r['degree']
+        admission=(profile.get('admission_date') or r['admission_date'] or '9999-12')[:7]
+        integrated=(profile.get('program_type') or r['official_program'])=='INTEGRATED'
+        fingerprint=hashlib.sha256((admission+'|'+r['name'].strip()).encode()).hexdigest()
+        return (degree!='DOCTOR',admission,_COHORT_POSITIONS.get(fingerprint,100),
+                not integrated,r['id'])
+    roster=rows(c,'SELECT id,name,degree,admission_date,official_program FROM researchers')
+    return {r['id']:i for i,r in enumerate(sorted(roster,key=key))}
+
+
+def ordered_people(c,people):
+    rank=researcher_order(c)
+    return sorted(people,key=lambda r:rank.get(r.get('researcher_id',r.get('id')),len(rank)))
+
+
 @app.get('/api/researchers')
 def list_researchers(sort:str='doctor_admission',degree:str='ALL',include_deleted:bool=False,
                      hide_graduated:bool=False,graduation_view:str='ALL',u=Depends(current_user)):
@@ -1201,8 +1241,8 @@ def list_researchers(sort:str='doctor_admission',degree:str='ALL',include_delete
                        'is_graduated':grad,'graduation_status':('GRADUATED' if grad else 'ACTIVE'),
                        'graduation_method':('MANUAL' if r.get('manual_graduated') else ('DATE' if grad else None))})
     if sort=='doctor_admission':
-        result.sort(key=lambda p:(0 if p['current_degree']=='DOCTOR' else 1,
-                                  p['admission_date'] or '9999-12-31',p['id']))
+        with db() as c:
+            result=ordered_people(c,result)
     if sort in ('masters','doctors'):
         preferred='MASTER' if sort=='masters' else 'DOCTOR'
         result.sort(key=lambda p:(p['current_degree']!=preferred,p['id']))
@@ -2602,7 +2642,7 @@ def irim_participants(pid:int,u=Depends(current_user)):
     # Only researcher IDs and names are exposed; never salary, refunds, or plans.
     with db() as c:
         project_access(c,u,pid)
-        return rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY name')
+        return ordered_people(c,rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY name'))
 
 
 
@@ -2631,7 +2671,7 @@ def project_irim_workspace(pid:int,u=Depends(current_user)):
         for row in details:by_person.setdefault(row['researcher_id'],[]).append(row)
         ids=set(enrolled)|set(last)
         people=[]
-        for person in rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY id'):
+        for person in ordered_people(c,rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY id')):
             rid=person['id']
             if rid not in ids:continue
             months=by_person.get(rid,[])
@@ -2645,7 +2685,7 @@ def project_irim_workspace(pid:int,u=Depends(current_user)):
         p_paid=[x['paid_krw'] for x in details if x['paid_krw'] is not None]
         p_scheduled=[x['scheduled_krw'] for x in details if x['scheduled_krw'] is not None]
         editable=u['role']=='APPROVER' or (u['role']=='PROJECT' and bool(u.get('project_admin')))
-        candidates=rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY id') if editable else []
+        candidates=ordered_people(c,rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY id')) if editable else []
         return {'project':dict(p),'can_manage':editable,'people':people,'candidates':candidates,
             'selected_ids':sorted(enrolled),'paid_total_krw':sum(p_paid) if p_paid else None,
             'scheduled_total_krw':sum(p_scheduled) if p_scheduled else None,
@@ -3234,7 +3274,7 @@ def monthly_payroll_report(c,month,version):
         person.update(has_payroll_activity=bool(person.get('salary_krw') or person['plan_total_krw'] or refund),
                       refund_completed_krw=refund,net_plan_total_krw=net,
                       net_difference_krw=net-salary if salary is not None else None)
-    return people
+    return ordered_people(c,people)
 
 
 @app.get('/api/payroll/{month}')
@@ -3244,7 +3284,7 @@ def get_payroll(month:str,u=Depends(current_user)):
     with db() as c:
         v=best_version(c,m)
         candidates=[dict(researcher_id=r['id'],name=r['name'],graduation_month=graduation_month_of(r),
-                         track=effective_track(c,r['id'],m)) for r in rows(c,'SELECT * FROM researchers ORDER BY name')
+                         track=effective_track(c,r['id'],m)) for r in ordered_people(c,rows(c,'SELECT * FROM researchers ORDER BY name'))
                     if after_graduation(c,r,m)]
         return {'month':m,'version':dict(v) if v else None,'graduate_candidates':candidates,
                 'current_month':korea_current_month(),
@@ -3891,7 +3931,7 @@ def annual_salary_rows(c,year):
             rid=item.pop('researcher_id')
             funded.add(rid)
             allocations.setdefault((rid,month),[]).append(item)
-    persons=rows(c,'SELECT * FROM researchers ORDER BY id')
+    persons=ordered_people(c,rows(c,'SELECT * FROM researchers ORDER BY id'))
     report=[]
     for r in persons:
         cells=[]
@@ -4303,7 +4343,7 @@ def project_allocation_report(c, pid: int, year: int):
             'comparison':compare(detail),
             'refund_completed_krw':sum(p['months'][idx].get('refund_completed_krw',0) for p in persons),
             'net_program_plan_krw':agg([p['months'][idx].get('net_program_plan_krw') for p in persons])})
-    return {'project':dict(project),'year':year,'people':persons,'totals':totals,'monthly':monthly,
+    return {'project':dict(project),'year':year,'people':ordered_people(c,persons),'totals':totals,'monthly':monthly,
         'comparison':comparison,'source_id':source['id'],'note':
         '프로그램 지급편성액과 iRIMS 지급예정액·지급기록은 서로 다른 자료입니다. '
         'iRIMS 지급기록은 은행 입금 증빙이 아닙니다. 미등록 월은 공란으로 표시합니다. '
@@ -4328,7 +4368,7 @@ def export_project_allocation(pid:int,year:int,u=Depends(current_user)):
         proj=one(c,'SELECT * FROM projects WHERE id=?',(pid,))
         project_access(c,u,pid)
         source=one(c,'SELECT * FROM sources WHERE project_id=?',(pid,))
-        people=rows(c,'SELECT * FROM researchers ORDER BY name')
+        people=ordered_people(c,rows(c,'SELECT * FROM researchers ORDER BY name'))
         # Plans are internal working documents; no draft plan visibility for project staff.
         months=[f'{year:04d}-{i:02d}' for i in range(1,13)]
         records={}
@@ -4345,7 +4385,8 @@ def export_project_allocation(pid:int,year:int,u=Depends(current_user)):
     ws.append([f'수행기관: {proj["sponsor"]} | 구분: {proj["kind"]} | 출력 기준: 프로그램 지급계획 (실제 입금 증빙 아님)'])
     ws.append(['연구원']+[f'{i}월' for i in range(1,13)]+['연간합계(원)'])
     by_id={r['id']:r['name'] for r in people}
-    for rid in sorted(records,key=lambda k:(by_id.get(k,''),k)):
+    positions={rid:i for i,rid in enumerate(by_id)}
+    for rid in sorted(records,key=lambda k:positions.get(k,len(positions))):
         rowno=ws.max_row+1
         vals=records[rid]
         ws.append([by_id.get(rid,f'ID {rid}')]+vals+[f'=SUM(B{rowno}:M{rowno})'])
@@ -4533,7 +4574,7 @@ def export_all_allocations(year:int,u=Depends(current_user)):
             if not v:continue
             for x in rows(c,'SELECT researcher_id,source_id,amount_krw FROM plans WHERE version_id=?',(v['id'],)):
                 values.setdefault((x['researcher_id'],x['source_id']),[None]*12)[i]=x['amount_krw']
-        people=rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY name')
+        people=ordered_people(c,rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY name'))
     book=Workbook();sheet=book.active;sheet.title=f'{year} 전체 지급편성'
     sheet.append([f'{year}년 연구실 전체 연구원 · 과제/재원별 지급 편성 (기본급 제외)'])
     sheet.append(['프로그램 편성 계획이며 실제 계좌 입금 내역을 의미하지 않습니다. 금액 단위: 원'])
@@ -4757,7 +4798,7 @@ def semester_validate(c,label,items):
 def semester_allocation_options(u=Depends(current_user)):
     allowed(u,'ADMIN','APPROVER')
     with db() as c:
-        people=rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY name')
+        people=ordered_people(c,rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY name'))
         rates=semester_rates(c)
     today=datetime.now(KOREA_TZ).year
     semesters=[{'value':f'{y}-{t}','label':f'{y}년 {t}학기','first':active_semester_range(f'{y}-{t}')[0],
@@ -4856,6 +4897,7 @@ def export_applications(year:int,start:int=1,end:int=12,u=Depends(current_user),
     suffix=f'{end:02d}' if year==last_year else f'{last_year}_{end:02d}'
     groups={'풀링제':{},'기관계정':{},'스타이펜드':{}}
     with db() as c:
+        rank=researcher_order(c)
         for i,mo in enumerate(months):
             v=best_version(c,mo)
             if not v:continue
@@ -4889,7 +4931,7 @@ def export_applications(year:int,start:int=1,end:int=12,u=Depends(current_user),
             cell.alignment=Alignment(horizontal='center')
         sheet.row_dimensions[2].height=24
         totals=[0]*len(months)
-        for (name,rid,project,pid),values in sorted(groups[title].items()):
+        for (name,rid,project,pid),values in sorted(groups[title].items(),key=lambda x:(rank[x[0][1]],x[0][2:])):
             sheet.append([name]+([project] if pool else [])+values+[sum(values)])
             for cell in sheet[sheet.max_row][:len(labels)]:cell.data_type='s'
             totals=[a+b for a,b in zip(totals,values)]
@@ -4938,7 +4980,7 @@ def stipend_allocations(year:int=2027,u=Depends(current_user),semester:str|None=
         revisions={m:(v['edit_revision'] if v and v['status']=='DRAFT' else 0) for m,v in versions.items()}
         amounts={m:support_month(c,m,v) for m,v in versions.items()}
         people=[]
-        for r in rows(c,'SELECT * FROM researchers WHERE deleted_at IS NULL ORDER BY name'):
+        for r in ordered_people(c,rows(c,'SELECT * FROM researchers WHERE deleted_at IS NULL ORDER BY name')):
             cells=[]
             for m in months:
                 values=amounts[m].get(r['id'],{})
@@ -5023,7 +5065,7 @@ def annual_salary_all_summary(year:int=2027,u=Depends(current_user)):
                     'graduation_month':graduation_month_of(r),'is_graduated_now':researcher_is_graduated(r),
                     'months':[{'month':f'{year:04d}-{i:02d}','amount_krw':None} for i in range(1,13)]})
         out=[]
-        for r in base['people']:
+        for r in ordered_people(c,base['people']):
             cells=[]; salary_total=0;plan_total=0; refund_total=0; has_plan=False
             for part in r['months']:
                 m=part['month'];v=best_version(c,m)
@@ -5073,7 +5115,7 @@ def get_payroll_refunds(year:int=2027,u=Depends(current_user)):
             JOIN researchers r ON r.id=e.researcher_id
             WHERE e.month BETWEEN ? AND ? AND e.status<>'CANCELLED'
             ORDER BY e.month,e.researcher_id,e.origin,e.id''',(f'{year:04d}-01',f'{year:04d}-12'))
-        people=rows(c,'''SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY id''')
+        people=ordered_people(c,rows(c,'''SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY id'''))
         sources=rows(c,'''SELECT s.id,s.name,s.kind,s.project_id,p.sponsor,p.start_date,p.end_date,p.status FROM sources s
             LEFT JOIN projects p ON p.id=s.project_id WHERE p.deleted_at IS NULL
             ORDER BY s.kind,s.name''')
@@ -5081,7 +5123,7 @@ def get_payroll_refunds(year:int=2027,u=Depends(current_user)):
     for entry in entries:
         names.setdefault(entry['researcher_id'],entry['researcher_name'])
     return {'year':year,'people':people,'sources':sources,'entries':entries,
-            'researchers':[{'id':rid,'name':name} for rid,name in sorted(names.items())]}
+            'researchers':[{'id':rid,'name':name} for rid,name in names.items()]}
 
 
 @app.post('/api/payroll-refunds',status_code=201)

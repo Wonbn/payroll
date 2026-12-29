@@ -674,7 +674,7 @@
   }
 
 
-  // The canonical order is the 연구원 page's 기본 정렬, with leads first.
+  // The canonical order is the 연구원 page's 기본 정렬.
   const researcherDisplayOrder = (a,b,rank) =>
     (rank.get(a.researcher_id)??Number.MAX_SAFE_INTEGER)-(rank.get(b.researcher_id)??Number.MAX_SAFE_INTEGER)
     || a.name.localeCompare(b.name,'ko');
@@ -691,8 +691,7 @@
     for(const person of people){
       person.periods.sort((a,b)=>a.start_month.localeCompare(b.start_month)||a.end_month.localeCompare(b.end_month));
     }
-    const lead=person=>Number(person.periods.some(period=>period.role==='LEAD'));
-    return people.sort((a,b)=>lead(b)-lead(a)||researcherDisplayOrder(a,b,rank));
+    return people.sort((a,b)=>researcherDisplayOrder(a,b,rank));
   }
 
   function resetAssignmentEditor(){
@@ -1392,7 +1391,6 @@
       api(`/api/annual-salary?year=${S.annualYear}`),api('/api/researchers?graduation_view=ALL')
     ]);
     const {rows,total:visibleTotal}=annualSalaryOverview(data);
-    rows.sort((a,b)=>a.researcher_id-b.researcher_id);
     // Counts and totals must reflect the same visible people as the table.
     const monthTotals=Array.from({length:12},(_,i)=>{
       const nums=rows.map(r=>r.months?.[i]?.amount_krw).filter(v=>v!=null);
@@ -1580,7 +1578,8 @@
   }
 
   function refundEditor(data){
-    const entries=[...data.entries].sort((a,b)=>(a.status==='COMPLETED')-(b.status==='COMPLETED')||b.month.localeCompare(a.month));
+    const rank=new Map(data.researchers.map((r,i)=>[r.id,i]));
+    const entries=[...data.entries].sort((a,b)=>rank.get(a.researcher_id)-rank.get(b.researcher_id)||(a.status==='COMPLETED')-(b.status==='COMPLETED')||b.month.localeCompare(a.month));
     return `<form id="refund-create" class="refund-form stack">
       <h4>환수 금액 입력</h4>
       <div class="formgrid four">
@@ -1808,7 +1807,7 @@
   // Hotel-style source allocation range selection.
   async function allocationPage(){
     const year=S.allocationYear,showAll=S.allocationShowGraduates,mode=S.allocationMode,first=allocationStart();
-    const all=await api('/api/researchers?sort=registered&graduation_view=ALL');
+    const all=await api('/api/researchers?sort=doctor_admission&graduation_view=ALL');
     if(year!==S.allocationYear||showAll!==S.allocationShowGraduates||mode!==S.allocationMode||first!==allocationStart()||S.tab!=='allocation')return;
     // Graduation month is inclusive. A later graduation must not hide earlier semesters.
     const graduated=new Set(all.filter(p=>{
@@ -2036,7 +2035,7 @@
   }
 
   async function payrollMonthly(){const [month,sources]=await Promise.all([api(`/api/payroll/${S.month}`),api('/api/sources')]);
-    const people=(month.people||[]).filter(r=>r.refund_completed_krw||visibleInPayroll(r,month.current_month)).sort((a,b)=>a.researcher_id-b.researcher_id);
+    const people=(month.people||[]).filter(r=>r.refund_completed_krw||visibleInPayroll(r,month.current_month));
     const candidates=month.graduate_candidates||[];
     const pending=S.gradEditMonth===S.month&&S.payrollAdjustOpen&&candidates.find(p=>p.researcher_id===S.selectedResearcher);
     if(pending&&!people.some(p=>p.researcher_id===pending.researcher_id&&!p.refund_only)){
