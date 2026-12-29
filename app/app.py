@@ -4667,6 +4667,34 @@ def iter_months(first,last):
         t=next_month(t)
 
 
+SEMESTER_RATES = {
+    'BK_MASTER':1000000, 'BK_DOCTOR':1600000, 'BK_COMPLETED':1300000,
+    'INSTITUTION_MASTER':440000, 'INSTITUTION_DOCTOR':600000
+}
+
+def semester_rates(c):
+    saved=get_setting(c,'semester_rates')
+    return {**SEMESTER_RATES,**(json.loads(saved) if saved else {})}
+
+
+@app.post('/api/semester-allocations/rates')
+def save_semester_rates(p:dict,u=Depends(current_user)):
+    allowed(u,'ADMIN','APPROVER')
+    rates=p.get('rates')
+    if not isinstance(rates,dict) or rates.keys()!=SEMESTER_RATES.keys():
+        raise HTTPException(422,'다섯 가지 월 기준액을 확인하세요.')
+    for amount in rates.values():
+        if money(amount)==0:raise HTTPException(422,'기준액은 1원 이상이어야 합니다.')
+    with db(write=True) as c:
+        previous=semester_rates(c)
+        if p.get('previous')!=previous:
+            raise HTTPException(409,'기준액이 변경되었습니다. 화면을 다시 열어 주세요.')
+        if previous!=rates:
+            set_setting(c,'semester_rates',json.dumps(rates))
+            audit(c,u['id'],'semester.rates','semester_rates',{'before':previous,'after':rates})
+    return {'rates':rates}
+
+
 def semester_entries(c,payload):
     items=payload.get('entries')
     if not isinstance(items,list) or not items or len(items)>400:
@@ -4678,12 +4706,18 @@ def semester_entries(c,payload):
         if type(rid) is not int or rid<=0:raise HTTPException(422,'연구원 ID를 확인해 주세요.')
         kind=enum(item.get('kind'),('BK','INSTITUTION'),'재원 종류')
         amount=money(item.get('amount_krw'))
+        preset=item.get('preset')
+        if preset is not None:
+            if not isinstance(preset,str) or preset not in SEMESTER_RATES or not preset.startswith(kind+'_'):
+                raise HTTPException(422,'선택한 지급 기준을 확인하세요.')
+            if semester_rates(c)[preset]!=amount:
+                raise HTTPException(409,'월 기준액이 바뀌었습니다. 다시 조회하고 검증하세요.')
         if (rid,kind) in keys:raise HTTPException(422,'같은 연구원·재원은 학기당 한 번만 입력하세요.')
         keys.add((rid,kind))
         person=one(c,'SELECT id,name FROM researchers WHERE id=? AND deleted_at IS NULL',(rid,))
         source=one(c,'SELECT id,name FROM sources WHERE kind=? AND project_id IS NULL',(kind,))
         checked.append({'researcher_id':rid,'name':person['name'],'kind':kind,'source_id':source['id'],
-                        'source_name':source['name'],'amount_krw':amount})
+                        'source_name':source['name'],'amount_krw':amount,'preset':preset})
     return checked
 
 
@@ -4724,11 +4758,12 @@ def semester_allocation_options(u=Depends(current_user)):
     allowed(u,'ADMIN','APPROVER')
     with db() as c:
         people=rows(c,'SELECT id,name FROM researchers WHERE deleted_at IS NULL ORDER BY name')
+        rates=semester_rates(c)
     today=datetime.now(KOREA_TZ).year
     semesters=[{'value':f'{y}-{t}','label':f'{y}년 {t}학기','first':active_semester_range(f'{y}-{t}')[0],
                 'last':active_semester_range(f'{y}-{t}')[1]}
                for y in range(2027,max(2031,today+4)) for t in (1,2)]
-    return {'semesters':semesters,'people':people}
+    return {'semesters':semesters,'people':people,'rates':rates}
 
 
 @app.post('/api/semester-allocations/preview')

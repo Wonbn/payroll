@@ -2261,37 +2261,83 @@
     if(!config.semesters.some(x=>x.value===S.semester))S.semester=config.semesters[0].value;
     const selected=config.semesters.find(x=>x.value===S.semester);
     const persons=config.people||[];
-    const cells=persons.map(p=>`<tr><th scope="row">${esc(p.name)}</th>${['BK','INSTITUTION'].map(k=>`<td class="semester-entry">
-      <label class="semester-check"><input type="checkbox" class="semester-include" data-rid="${p.id}" data-kind="${k}"/> 적용</label>
-      <input type="number" class="semester-amount" data-rid="${p.id}" data-kind="${k}" min="0" step="1" placeholder="월 금액(원)" aria-label="${esc(p.name)} ${esc(kindLabel(k))} 월 금액" disabled/>
+    const labels={BK_MASTER:'석사',BK_DOCTOR:'박사 재학',BK_COMPLETED:'박사 수료',INSTITUTION_MASTER:'석사',INSTITUTION_DOCTOR:'박사'};
+    const keys=Object.keys(labels),kinds=['BK','INSTITUTION'];
+    const ratesFor=k=>keys.filter(key=>key.startsWith(k+'_'));
+    const cells=persons.map(p=>`<tr><th scope="row">${esc(p.name)}</th>${kinds.map(k=>`<td class="semester-entry" data-rid="${p.id}" data-kind="${k}">
+      <div class="rate-picks" role="radiogroup" aria-label="${esc(p.name)} ${kindLabel(k)}">
+      ${['',...ratesFor(k),'manual'].map(key=>`<label><input type="radio" name="rate-${p.id}-${k}" value="${key}" ${!key?'checked':''}>
+        <span>${!key?'미적용':key==='manual'?'직접 입력':labels[key]}${labels[key]?`<small data-price="${key}">${money(config.rates[key])}</small>`:''}</span></label>`).join('')}
+      </div><input type="number" class="semester-amount" min="0" step="1" placeholder="월 금액(원)" aria-label="${esc(p.name)} ${kindLabel(k)} 월 금액" hidden disabled/>
     </td>`).join('')}</tr>`).join('');
+    const editor=`<details class="rate-editor" id="rate-editor"><summary>월 기준액 설정</summary>
+      <p class="explain">변경한 기준액은 다음 편성부터 사용합니다. 저장된 편성은 그대로 유지됩니다.</p>
+      <form id="rate-form"><div class="rate-fields">${keys.map(key=>`<label>${key.startsWith('BK_')?'BK':'기관계정'} · ${labels[key]}
+      <input name="${key}" type="number" min="1" max="100000000000" required step="1" value="${config.rates[key]}"></label>`).join('')}</div>
+      <div class="actionbar"><button type="submit" class="primary">기준액 저장</button><button type="reset">취소</button></div></form></details>`;
     $('main').innerHTML=allocationModeTabs()+`<section class="panel semester-workspace"><div class="list-header"><h3>BK · 기관계정 편성</h3>
       <label class="semester-choose">대상 학기<select id="semester-choice">${config.semesters.map(x=>`<option value="${x.value}" ${x.value===S.semester?'selected':''}>${esc(x.label)}</option>`).join('')}</select></label></div>
       <p class="explain">${esc(selected.first)} ~ ${esc(selected.last)} · 매월 동일한 금액이 각 연구원의 BK·기관계정 재원에 입력됩니다. 2027년 1~2월은 개별 편성만 가능합니다.</p>
-      <p class="explain">체크한 대상자와 재원만 변경되며, 기존에 개별 편성한 다른 연구원·재원은 유지됩니다. 일괄 입력 후에도 연구원별 지급 편성에서 수정할 수 있습니다.</p>
+      ${editor}
+      <p class="explain">지급 기준을 선택하세요. 석사는 재학·수료 기준이 같습니다. 미적용은 기존 금액을 유지하며, 지급액을 없애려면 직접 입력에서 0원을 지정하세요.</p>
       <div class="table-wrap semester-table"><table><thead><tr><th>연구원</th><th>BK 장학금 · 월 금액</th><th>기관계정 균등지급 · 월 금액</th></tr></thead><tbody>${cells}</tbody></table></div>
       <div class="actionbar"><button type="button" id="semester-preview" class="primary">적용 전 검증 · 미리보기</button><button type="button" id="semester-apply" disabled>검증된 편성 일괄 적용</button></div>
       <div id="semester-preview-result" aria-live="polite"></div></section>`;
     bindAllocationModeTabs();
     $('semester-choice').onchange=e=>{S.semester=e.target.value;S.semesterPreview=null;render();};
-    const collect=()=>[...document.querySelectorAll('.semester-include:checked')].map(c=>{
-      const field=document.querySelector(`.semester-amount[data-rid="${c.dataset.rid}"][data-kind="${c.dataset.kind}"]`);
-      if(field.value.trim()==='')throw Error('선택된 대상자의 월 지급액을 입력해 주세요.');
-      return {researcher_id:Number(c.dataset.rid),kind:c.dataset.kind,amount_krw:Number(field.value)};
-    });
-    document.querySelectorAll('.semester-include').forEach(c=>c.onchange=()=>{
-      document.querySelector(`.semester-amount[data-rid="${c.dataset.rid}"][data-kind="${c.dataset.kind}"]`).disabled=!c.checked;
-      S.semesterPreview=null;$('semester-apply').disabled=true;
-    });
-    document.querySelectorAll('.semester-amount').forEach(c=>c.oninput=()=>{S.semesterPreview=null;$('semester-apply').disabled=true;});
+    const form=$('rate-form'),entries=[...document.querySelectorAll('.semester-entry')];
+    let edit=0;
+    function invalidate(){
+      edit++;S.semesterPreview=null;$('semester-apply').disabled=true;
+      $('semester-preview-result').replaceChildren();
+    }
+    invalidate();
+    const dirty=()=>keys.some(key=>form.elements[key].valueAsNumber!==config.rates[key]);
+    form.oninput=invalidate;
+    form.onreset=()=>{$('rate-editor').open=false;invalidate();};
+    form.onsubmit=async e=>{
+      e.preventDefault();invalidate();
+      const rates=Object.fromEntries(keys.map(key=>[key,form.elements[key].valueAsNumber]));
+      const submit=form.querySelector('[type=submit]');submit.disabled=true;
+      try{
+        const result=await api('/api/semester-allocations/rates',{previous:config.rates,rates});
+        if(!form.isConnected)return;
+        config.rates=result.rates;
+        for(const key of keys)form.elements[key].defaultValue=String(config.rates[key]);
+        form.querySelectorAll('input').forEach(input=>input.value=input.defaultValue);
+        document.querySelectorAll('[data-price]').forEach(el=>el.textContent=money(config.rates[el.dataset.price]));
+        invalidate();$('rate-editor').open=false;notify('월 기준액을 저장했습니다. 기존 편성은 유지됩니다.');
+      }catch(err){notify(explainError(err),true);}finally{submit.disabled=false;}
+    };
+    for(const cell of entries){
+      cell.oninput=()=>{
+        invalidate();
+        const manual=cell.querySelector('input:checked').value==='manual',field=cell.querySelector('.semester-amount');
+        field.disabled=field.hidden=!manual;
+        if(manual&&document.activeElement!==field)field.focus();
+      };
+    }
+    const collect=()=>{
+      if(dirty()){$('rate-editor').open=true;throw Error('변경한 기준액을 저장하거나 취소하세요.');}
+      return entries.flatMap(cell=>{
+        const key=cell.querySelector('input:checked').value;
+        if(!key)return [];
+        const manual=key==='manual';
+        return [{researcher_id:Number(cell.dataset.rid),kind:cell.dataset.kind,preset:manual?null:key,
+          amount_krw:manual?cell.querySelector('.semester-amount').valueAsNumber:config.rates[key]}];
+      });
+    };
     $('semester-preview').onclick=async()=>{try{
       const entries=collect();if(!entries.length)throw Error('BK 또는 기관계정 지급 대상자를 선택해 주세요.');
       if(entries.some(x=>!Number.isSafeInteger(x.amount_krw)||x.amount_krw<0))throw Error('월 금액을 원 단위 정수로 입력해 주세요.');
       const payload={semester:S.semester,entries};
+      const revision=edit;
       const preview=await api('/api/semester-allocations/preview',payload);
+      if(revision!==edit||!form.isConnected)return;
       S.semesterPreview={...preview,serialized:JSON.stringify(payload)};
       $('semester-preview-result').innerHTML=`<div class="${preview.conflicts.length?'banner warning':'callout'}">
         <b>${preview.conflicts.length?'적용 불가 · 충돌 확인':'검증 완료'}</b><p>${esc(preview.months[0]+' ~ '+preview.months.at(-1))} · ${entries.length}개 대상/재원 · ${preview.months.length}개월</p>
+        ${preview.entries.map(x=>`<p>${esc(x.name)} · ${esc(x.source_name)} · ${labels[x.preset]||'직접 입력'} · 월 <b>${money(x.amount_krw)}</b></p>`).join('')}
         ${preview.conflicts.map(v=>`<p>${esc(v)}</p>`).join('')}
         ${preview.overwrites?.length?`<details open><summary>기존 개별 편성 변경 (${preview.overwrites.length}건)</summary>${preview.overwrites.map(v=>`<p>${esc(v)}</p>`).join('')}</details>`:'<p>기존 개별 편성의 다른 연구원·재원은 유지됩니다.</p>'}</div>`;
       $('semester-apply').disabled=!preview.can_apply;
@@ -2334,6 +2380,7 @@
     'opening.2026.final':'2026년 이월 차액 확정','payment.confirm':'지급 확인',
     'registration.import':'행정 등록현황 가져오기',
     'project.roster.import':'과제·참여인력 편성 반영','researcher.internship.import':'인턴 및 입학 예정 등록',
+    'semester.rates':'BK·기관계정 기준액 변경',
     'semester.apply':'학기별 BK·기관계정 일괄 편성',
     'repayment.create':'환수 지시 등록','repayment.applied':'환수 행정 신청완료',
     'repayment.completed':'환수 실제 진행완료','repayment.cancelled':'환수 지시 취소'
