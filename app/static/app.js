@@ -327,9 +327,31 @@
           `<span><span>${label}</span><b>${value}</b></span>`).join('')}</span>
       </button>`).join('')}
     </section>`;
-    if(window.payrollWeb?.defaultFile){
-      $('main').insertAdjacentHTML('beforeend',`<section class="panel" style="margin-top:18px"><div class="list-header"><h3>기본 데이터 동기화</h3><button id="dashboard-sync" class="primary">기본 데이터와 비교</button></div><p class="explain">내 드라이브의 자료를 기준으로 차이를 확인합니다. 선택한 항목만 백업 후 반영합니다.</p></section>`);
-      $('dashboard-sync').onclick=async()=>{S.tab='settings';await render();$('sync-default')?.click();};
+    if(window.payrollWeb){
+      $('main').insertAdjacentHTML('beforeend',`<section class="panel" style="margin-top:18px"><div class="list-header"><h3>다른 데이터 파일 가져오기</h3><button id="dashboard-import" class="primary">파일 선택 및 비교</button></div><p class="explain" id="previous-status">백업 ZIP 또는 SQLite 파일을 선택하면 차이를 확인하고 원하는 항목만 반영할 수 있습니다.</p></section>`);
+      $('dashboard-import').onclick=async()=>{
+        S.tab='settings';await render();
+        $('merge-file')?.scrollIntoView({block:'center'});$('merge-file')?.click();
+      };
+      const web=window.payrollWeb;
+      if(web.checkPrevious){
+        const status=$('previous-status');
+        status.textContent='이전 버전에서 저장한 파일과 기본 데이터를 비교하고 있습니다…';
+        try{
+          const incoming=await web.defaultFile();
+          const {rows}=await upload('/api/merge/preview',incoming);
+          if(!status.isConnected)return;
+          web.checkPrevious=false;
+          if(rows.length){
+            status.textContent='기존 파일을 보존했습니다. 기본 데이터와 다른 '+rows.length+'건을 확인하세요.';
+            const review=document.createElement('button');
+            review.textContent='차이 확인 및 선택 병합';
+            review.onclick=async()=>{S.tab='settings';await render();$('sync-default')?.click();$('merge-file')?.scrollIntoView({block:'center'});};
+            status.after(review);
+            web.checkPrevious=true;
+          }else{web.checked();status.textContent='기본 데이터와 비교한 결과 차이가 없습니다.';}
+        }catch{status.textContent='기존 파일을 열었습니다. 기본 데이터 비교는 새로고침 시 다시 시도합니다.';}
+      }
     }
 
     $('main').querySelectorAll('[data-dashboard-tab]').forEach(button=>
@@ -2363,7 +2385,7 @@
     return `<section class="panel merge-panel" id="merge-panel">
       <div class="list-header"><h3>데이터 비교 · 선택 병합</h3><button type="button" id="merge-export">현재 데이터 비교용 ZIP 내보내기</button></div>
       <p class="explain">현재 열린 교수님 데이터를 기준으로 비교합니다. 다른 PC에서 내보낸 비교용 ZIP, 백업 ZIP 또는 payroll.sqlite3를 선택하세요. 비교만으로 저장되지는 않습니다.</p>
-      <div class="merge-tools">${window.payrollWeb?.defaultFile?'<button type="button" class="primary" id="sync-default">기본 데이터 동기화</button>':''}<input type="file" id="merge-file" accept=".zip,.sqlite3" aria-label="비교할 백업 파일">
+      <div class="merge-tools">${window.payrollWeb?.defaultFile?'<button type="button" class="primary" id="sync-default">기본 데이터와 비교</button>':''}<input type="file" id="merge-file" accept=".zip,.sqlite3" aria-label="비교할 백업 파일">
       <button type="button" id="merge-preview" class="primary">차이 비교</button></div>
       <div id="merge-message" role="status" aria-live="polite"></div>
       <div id="merge-results"></div>
@@ -2379,7 +2401,7 @@
     $('merge-export').onclick=()=>{if(confirm('연구원 이름과 인건비가 포함된 비교용 파일입니다. 교수님께만 안전하게 전달하세요. 로그인 정보와 첨부파일은 제외됩니다. 내보낼까요?'))openFile('/api/merge/export');};
     const status=(text,error=false)=>{msg.textContent=text;msg.classList.toggle('merge-error',error);};
     const busy=v=>{input.disabled=preview.disabled=v;output.inert=v;};
-    input.onchange=()=>{output.replaceChildren();status('');};
+    input.onchange=()=>{output.replaceChildren();status('');if(input.files.length)compare();};
     async function compare(done=''){
       const file=input.files[0];
       if(!file)return status('비교할 파일을 선택하세요.',true);

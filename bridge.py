@@ -89,3 +89,20 @@ async def handle(method, path, query, headers, body):
     except Exception:   # the 500 answer has already been sent; keep the details in the console
         traceback.print_exc()
     return status, [h for h in out if h[0].lower() != 'set-cookie'], b''.join(chunks), state() != before
+
+
+def empty_workspace():
+    # Only pristine databases without user records can be initialized automatically.
+    if any((DATA / 'attachments').iterdir()):
+        return False
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(DATA / 'payroll.sqlite3')) as c:
+        setup = {'users', 'app_settings', 'salary_policies', 'salary_policy_rates', 'sources', 'sqlite_sequence'}
+        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'researchers', 'projects', 'plans'} <= tables:
+            return False
+        for name in tables - setup:
+            if not name.isidentifier() or c.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone():
+                return False
+        return True
